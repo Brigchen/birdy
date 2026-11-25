@@ -1477,7 +1477,13 @@ _EFFICIENTNET_SOFTMAX_TEMPERATURE = 0.6
 _SPECIES_MODEL_PATH = _SPECIES_MODEL_RES34_PATH
 _SPECIES_MODEL_RES50_PATH = _SPECIES_MODEL_RES34_PATH  # 已弃用，仅保留导入兼容
 _BIRD_INFO_PATH = str(_BIRDY_ROOT / "models" / "bird_info.json")
-_DEFAULT_BIRD_YOLO = str(_BIRDY_ROOT / "models" / "bird-seg.pt")
+def resolve_bird_model_path(root: Optional[Path] = None) -> str:
+    """鸟体检测权重：models/birdy11n.pt（Git LFS）。"""
+    base = Path(root) if root is not None else _BIRDY_ROOT
+    return str(base / "models" / "birdy11n.pt")
+
+
+_DEFAULT_BIRD_YOLO = resolve_bird_model_path()
 _DEFAULT_EYE_YOLO = str(_BIRDY_ROOT / "models" / "birdeye.pt")
 
 # GUI / CLI 下拉：resnet34 → bird_iden_res34.pth；efficientnet_b0 → bird_iden_efficient_b0.pt
@@ -2540,8 +2546,9 @@ _YOLO_PREC_KWARG: Optional[str] = None  # "quantize"（新版）/ "half"（旧�
 def yolo_predict_with_imgsz(model, image, conf: float, imgsz: int = BIRD_YOLO_IMGSZ):
     """CUDA 上 FP16；显存不够则按 1280→960→640 降级。
 
-    Ultralytics 新版把 ``half`` 改名为 ``quantize``（16=FP16，32=FP32），
-    旧版只认 ``half``；这里先按新版传参，遇到 TypeError 再回退并记住结果。
+    Ultralytics 8.4.80 起把 ``half`` 改名为 ``quantize``（16=FP16，32=FP32）。
+    更早的版本只认 ``half``，拒绝未知参数时抛 TypeError 或 SyntaxError。
+    两种都回退到 ``half`` 并记住。
     """
     import torch
 
@@ -2565,7 +2572,7 @@ def yolo_predict_with_imgsz(model, image, conf: float, imgsz: int = BIRD_YOLO_IM
                     verbose=False,
                     **{prec_name: prec_value},
                 )
-            except TypeError as e:
+            except (TypeError, SyntaxError) as e:
                 if prec_name != "quantize" or "quantize" not in str(e):
                     raise
                 # 旧版 Ultralytics 不认 quantize：回退到 half 并缓存
@@ -2754,7 +2761,7 @@ class BirdAndEyeDetector:
             self.bird_model = YOLO(bird_model_path)
         except Exception as e:
             raise _runtime_error_bad_torch_file(
-                e, bird_model_path, "鸟类检测模型（bird-seg.pt）无法读取"
+                e, bird_model_path, "鸟类检测模型无法读取"
             ) from e
         self.bird_model.to(device)
 
@@ -3610,7 +3617,7 @@ class BirdAndEyeDetector:
 def process_folder(
     input_folder: str,
     output_folder: str,
-    bird_model_path: str = str(_BIRDY_ROOT / "models" / "bird-seg.pt"),
+    bird_model_path: str = "",
     eye_model_path: str = str(_BIRDY_ROOT / "models" / "birdeye.pt"),
     species_model_path: Optional[str] = None,
     local_species_model: str = LOCAL_SPECIES_MODEL_MNV4S,
@@ -3669,6 +3676,8 @@ def process_folder(
         crop_counter = {"n": 0}
 
     # 初始化检测器
+    if not bird_model_path:
+        bird_model_path = resolve_bird_model_path()
     detector = BirdAndEyeDetector(
         bird_model_path=bird_model_path,
         eye_model_path=eye_model_path,
@@ -3782,8 +3791,8 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--bird-model", type=str,
-        default=str(_BIRDY_ROOT / "models" / "bird-seg.pt"),
-        help="鸟类检测模型路径",
+        default=resolve_bird_model_path(),
+        help="鸟类检测模型路径（默认 models/birdy11n.pt）",
     )
     parser.add_argument(
         "--eye-model", type=str,

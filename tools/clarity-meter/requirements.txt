@@ -1,4 +1,4 @@
-# clarity-meter — 依赖 Birdy 主项目的 src/ 与 models/bird-seg.pt
+# clarity-meter — 依赖 Birdy 主项目的 src/ 与 models/birdy11n.pt
 # 安装: python -m pip install -r requirements.txt
 
 PyQt5>=5.15.0

@@ -35,7 +35,7 @@ Thumbs.db
 # --- 模型与权重（体积大；与 src/ 同级 models/ 为当前布局）---
 models/*.pt
 models/*.pth
-!models/bird-seg.pt
+!models/birdy11n.pt
 !models/bird_iden_res34.pth
 models/*.onnx
 models/*.engine

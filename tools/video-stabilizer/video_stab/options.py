@@ -25,7 +25,7 @@ class StabilizeOptions:
     track_margin_ratio: float = 0.15  # 追踪模式裁边余量
 
     keep_audio: bool = True
-    bird_model: Optional[str] = None  # 默认自动找仓库 models/bird-seg.pt
+    bird_model: Optional[str] = None  # 默认自动找仓库 models/birdy11n.pt
     init_bbox: Optional[Tuple[int, int, int, int]] = None  # 像素框 x,y,w,h
     init_bbox_norm: Optional[Tuple[float, float, float, float]] = None  # 鸟体相对框 0–1
     view_norm: Optional[Tuple[float, float, float, float]] = None  # 输出画面相对框 0–1

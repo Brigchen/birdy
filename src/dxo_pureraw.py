@@ -110,8 +110,35 @@ def _hidden_subprocess_kwargs() -> dict:
     }
 
 
-def _win_pids_named(image_name: str) -> List[int]:
-    """按 exe 名取 PID。用 Toolhelp，不启动 tasklist，因此不会弹出终端。"""
+_STILL_ACTIVE = 259
+
+
+def _pureraw_blocks_launch(threads: int, windows: int, exit_code: Optional[int]) -> bool:
+    """有窗口或仍有线程的实例会吃掉插件参数，启动前要先关掉。
+
+    无线程、无窗口的条目打不开窗口，托盘里也不会有图标。父进程已经退出时
+    这种残留仍会出现在进程列表里，结束不掉也不应挡住 Lightroom 插件启动。
+    """
+    if exit_code is not None and exit_code != _STILL_ACTIVE:
+        return False
+    return int(threads) > 0 or int(windows) > 0
+
+
+def _pureraw_lock_pid(name: str) -> Optional[int]:
+    """qtsingleapp-DxOPur-<pid 十六进制>-<会话>-lockfile 里的 PID。"""
+    parts = (name or "").split("-")
+    if len(parts) != 5 or parts[0] != "qtsingleapp" or parts[1] != "DxOPur":
+        return None
+    if parts[4] != "lockfile":
+        return None
+    try:
+        return int(parts[2], 16)
+    except ValueError:
+        return None
+
+
+def _win_process_rows(image_name: str) -> List[Tuple[int, int]]:
+    """按 exe 名取 (PID, 线程数)。用 Toolhelp，不启动 tasklist，因此不会弹出终端。"""
     if os.name != "nt" or not image_name:
         return []
     import ctypes
@@ -139,33 +166,82 @@ def _win_pids_named(image_name: str) -> List[int]:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
         want = image_name.lower()
-        pids: List[int] = []
+        rows: List[Tuple[int, int]] = []
         ok = kernel.Process32FirstW(snap, ctypes.byref(entry))
         while ok:
             if entry.szExeFile.lower() == want:
-                pids.append(int(entry.th32ProcessID))
+                rows.append((int(entry.th32ProcessID), int(entry.cntThreads)))
             ok = kernel.Process32NextW(snap, ctypes.byref(entry))
-        return pids
+        return rows
     finally:
         kernel.CloseHandle(snap)
 
 
-def _find_running_pureraw() -> Optional[Tuple[int, str]]:
-    """检测已在运行的 PureRAW 主程序实例，返回 (PID, 启动时间文本)。
+def _win_pids_named(image_name: str) -> List[int]:
+    return [pid for pid, _threads in _win_process_rows(image_name)]
 
-    PureRAW 是单实例应用。托盘里已有的实例（常见为 --run-in-tray）
-    不会接 --as-lightroom-last-settings-plugin 批处理：新进程交完参数
-    就退出，队列不会开始。调用前要先关掉这个实例。
+
+def _process_exit_code(pid: int) -> Optional[int]:
+    """进程退出码。打不开（拒绝访问或已消失）时返回 None。259 表示仍在运行。"""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.windll.kernel32
+    handle = kernel.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return None
+    try:
+        code = wintypes.DWORD()
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return None
+        return int(code.value)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _window_count(pid: int) -> int:
+    """该进程的顶层窗口数，含不可见窗口。托盘图标也要有窗口。"""
+    if os.name != "nt":
+        return 0
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    found = [0]
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _collect(hwnd, _lparam):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if int(owner.value) == int(pid):
+            found[0] += 1
+        return True
+
+    user32.EnumWindows(_collect, 0)
+    return found[0]
+
+
+def _find_running_pureraw() -> Optional[Tuple[int, str]]:
+    """检测会接管插件参数的 PureRAW，返回 (PID, 启动时间文本)。
+
+    有窗口或仍有线程的实例不接 --as-lightroom-last-settings-plugin。
+    无线程、无窗口的残留不算，避免没图标时被误判成托盘程序。
     """
     if os.name != "nt":
         return None
     exe = find_pureraw_exe()
     if exe is None:
         return None
-    pids = _win_pids_named(Path(exe).name)
-    if not pids:
+    rows = [
+        (pid, threads)
+        for pid, threads in _win_process_rows(Path(exe).name)
+        if _pureraw_blocks_launch(threads, _window_count(pid), _process_exit_code(pid))
+    ]
+    if not rows:
         return None
-    return pids[0], ""
+    return rows[0][0], ""
 
 
 def _lightroom_classic_exe() -> Optional[str]:
@@ -342,15 +418,51 @@ def _pureraw_log_hint() -> str:
     return " PureRAW 日志：" + " | ".join(hints[-6:])
 
 
-def _cli_batch_unsupported_hint() -> str:
-    """PureRAW 处理开始后自行退出、任务全部被取消时，给出可执行的建议。
+def _exit_code_text(rc: Optional[int]) -> str:
+    """把 Windows 异常退出码写成可认的十进制。3221226505 即 0xC0000409。"""
+    if rc is None:
+        return "?"
+    shown = rc + 2**32 if rc < 0 else rc
+    if shown == 0xC0000409:
+        return f"{shown}（PureRAW 异常退出）"
+    return str(rc)
 
-    实测 6.8.0.7：「Start processing」之后主进程约 30 秒就结束，保存任务队列
-    被析构，已排队的图全部 "Processing Cancelled" → "Cannot save image"，
-    一张都出不来。同一台机器上 PureRAW 自己的 GUI 也是闪屏后消失，DxO 的
-    崩溃上报（CrashReports/__sentry-event）记录 level=fatal / native。
-    所以不是命令行参数的问题，而是 PureRAW 自身在本机启动后崩溃退出。
-    """
+
+def _stuck_pureraw_pids() -> List[int]:
+    """没有窗口、线程数为 0 的残留。结束被拒绝时，新的保存会被取消。"""
+    if os.name != "nt":
+        return []
+    exe = find_pureraw_exe()
+    if exe is None:
+        return []
+    stuck: List[int] = []
+    for pid, threads in _win_process_rows(Path(exe).name):
+        if int(threads) <= 0 and _window_count(pid) == 0:
+            stuck.append(pid)
+    return stuck
+
+
+def _cancel_on_exit_advice(log_text: str, stuck_pids: List[int]) -> str:
+    """主进程退出把保存队列拆掉时，说明该怎么处理。"""
+    if "Processing Cancelled" not in log_text and "Cannot save image" not in log_text:
+        return ""
+    if stuck_pids:
+        pids = "、".join(str(pid) for pid in stuck_pids)
+        return (
+            "DxO PureRAW：降噪已经开始，主进程马上退出，保存被取消"
+            "（Processing Cancelled，JPEG 不会留下）。"
+            f"同时还有结束不掉的 PureRawv6.exe：{pids}。"
+            "这些进程没有窗口，托盘里也没有图标，普通权限结束会被系统拒绝。"
+            "请用管理员身份打开任务管理器，结束这些 PureRawv6.exe，或重启电脑后再试。"
+            "在此之前再重试不会出图。"
+        )
+    return (
+        "DxO PureRAW：降噪已经开始，主进程在写出 JPEG 前退出，保存被取消"
+        "（Processing Cancelled）。这次不是 Lightroom 还没打开。"
+    )
+
+
+def _cli_batch_unsupported_hint() -> str:
     log = Path(os.environ.get("LOCALAPPDATA", "")) / "DxO_Labs" / "DxO PureRAW 6" / "Logs" / "PureRAWv6.txt"
     if not log.is_file():
         return ""
@@ -358,15 +470,7 @@ def _cli_batch_unsupported_hint() -> str:
         text = log.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    if "Processing Cancelled" not in text and "Cannot save image" not in text:
-        return ""
-    return (
-        "DxO PureRAW：处理一开始主进程就自行退出，排队中的图被全部取消"
-        "（日志里 Start processing → Processing Cancelled → Cannot save image）。"
-        "本机实测 PureRAW 6.8 连界面都是闪屏后崩溃退出，不是参数或输出目录的问题。"
-        "建议先修复安装 DxO PureRAW（或在驱动/系统更新后重装），"
-        "也可以回退到 6.7 再重跑本批量。"
-    )
+    return _cancel_on_exit_advice(text, _stuck_pureraw_pids())
 
 
 def _available_lr_version_from_log() -> str:
@@ -431,35 +535,98 @@ def _ensure_lightroom_plugin(log_cb: Callable[[str], None], pureraw_exe: str) ->
     )
 
 
-def _close_running_pureraw(log_cb: Callable[[str], None]) -> None:
-    """关掉托盘里的 PureRAW，让接下来的插件批处理成为主实例。"""
+def _clear_stale_pureraw_locks(live_pids: set) -> List[str]:
+    """删掉 PID 已不在的 qtsingleapp 锁。空锁会让新的插件进程把参数交给死人。"""
+    temp = os.environ.get("TEMP") or os.environ.get("TMP")
+    if not temp:
+        return []
+    removed: List[str] = []
+    for path in Path(temp).glob("qtsingleapp-DxOPur-*-lockfile"):
+        pid = _pureraw_lock_pid(path.name)
+        if pid is None or pid in live_pids:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        removed.append(path.name)
+    return removed
+
+
+def _taskkill_pid(pid: int):
+    return subprocess.run(
+        ["taskkill", "/PID", str(pid), "/T", "/F"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        **_hidden_subprocess_kwargs(),
+    )
+
+
+def _close_running_pureraw(
+    log_cb: Callable[[str], None],
+    should_cancel: Optional[Callable[[], bool]] = None,
+) -> None:
+    """关掉会接管参数的 PureRAW，再让本次以 Lightroom 插件身份启动。
+
+    没有窗口、线程数为 0 的残留不是托盘图标。结束不掉也继续往下走，
+    否则会停在关闭超时，根本不会打开 Lightroom。
+    """
+    if os.name != "nt":
+        return
+    exe = find_pureraw_exe()
+    if exe is None:
+        return
+    image = Path(exe).name
+    rows = _win_process_rows(image)
+    live = {pid for pid, _threads in rows}
+    removed = _clear_stale_pureraw_locks(live)
+    if removed:
+        log_cb(f"DxO PureRAW：已清掉 {len(removed)} 个失效的单实例锁。")
+
+    for pid, threads in rows:
+        windows = _window_count(pid)
+        exit_code = _process_exit_code(pid)
+        if _pureraw_blocks_launch(threads, windows, exit_code):
+            continue
+        log_cb(
+            f"DxO PureRAW 残留进程 PID {pid}（线程 {threads}，窗口 {windows}）。"
+            "没有窗口，托盘里不会有图标。不阻挡本次启动，接着打开 Lightroom，再用插件调用。"
+        )
+        try:
+            _taskkill_pid(pid)
+        except Exception as exc:
+            log_cb(f"DxO PureRAW：结束残留进程 {pid} 失败（{exc}），继续启动插件。")
+
     running = _find_running_pureraw()
     if running is None:
         return
     pid = running[0]
     log_cb(
-        f"DxO PureRAW 已在托盘运行（PID {pid}）。"
-        "这个实例不接收 Birdy 的批处理参数，先关闭再重新启动。"
+        f"DxO PureRAW 已在运行（PID {pid}，有窗口）。"
+        "这个实例不接收 Birdy 的批处理参数，先关闭，再打开 Lightroom 并用插件调用。"
     )
     try:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            **_hidden_subprocess_kwargs(),
-        )
+        killed = _taskkill_pid(pid)
     except Exception as exc:
         raise RuntimeError(
             f"无法关闭已在运行的 PureRAW（PID {pid}）：{exc}"
         ) from exc
+    if killed.returncode not in (0, 128):
+        detail = (killed.stderr or killed.stdout or "").strip()
+        raise RuntimeError(
+            f"无法关闭已在运行的 PureRAW（PID {pid}）：{detail or killed.returncode}"
+        )
     deadline = time.time() + 20
     while time.time() < deadline:
+        if should_cancel is not None and should_cancel():
+            raise RuntimeError("DxO PureRAW：已取消。")
         if _find_running_pureraw() is None:
             return
         time.sleep(0.4)
     raise RuntimeError(
-        f"PureRAW（PID {pid}）关闭超时。请从托盘退出 DxO PureRAW 后重试。"
+        f"PureRAW（PID {pid}）仍在运行且有窗口，结束超时。"
+        "请在任务管理器中结束 PureRawv6.exe 后重试。"
     )
 
 
@@ -589,7 +756,7 @@ def run_pureraw_batch(
 
     # 托盘里已有的实例不接插件批处理。先关掉，再让本次启动成为主实例。
     try:
-        _close_running_pureraw(_log)
+        _close_running_pureraw(_log, should_cancel=should_cancel)
     except Exception:
         batch_file.unlink(missing_ok=True)
         raise
@@ -657,6 +824,13 @@ def run_pureraw_batch(
                         _log(f"DxO PureRAW：启动进程已退出，输出仍在增加（{n}/{total}）…")
                         continue
                 if n == 0 and retries_left > 0:
+                    advice = _cli_batch_unsupported_hint()
+                    if advice:
+                        _log(
+                            f"DxO PureRAW：进程已退出（退出码 {_exit_code_text(rc)}），"
+                            "没有生成输出。" + advice
+                        )
+                        break
                     retries_left -= 1
                     proc_gone = False
                     hint = _pureraw_log_hint()
@@ -666,8 +840,8 @@ def run_pureraw_batch(
                         launch[2] = f"--lr-version={lr_ver}"
                         _log(f"DxO PureRAW：改用日志里的 Lightroom 版本 {lr_ver} 再试。")
                     _log(
-                        f"DxO PureRAW：进程已退出（退出码 {rc}），没有生成输出。"
-                        "Lightroom 可能还在打开，稍后再试。"
+                        f"DxO PureRAW：进程已退出（退出码 {_exit_code_text(rc)}），"
+                        "没有生成输出。Lightroom 可能还在打开，稍后再试。"
                         + hint
                     )
                     time.sleep(10)
@@ -680,8 +854,8 @@ def run_pureraw_batch(
                     continue
                 if n == 0:
                     _log(
-                        f"DxO PureRAW：进程已退出（退出码 {rc}），没有生成输出。"
-                        f"本次 --lr-version={lr_ver}。"
+                        f"DxO PureRAW：进程已退出（退出码 {_exit_code_text(rc)}），"
+                        f"没有生成输出。本次 --lr-version={lr_ver}。"
                         + _pureraw_log_hint()
                     )
                     advice = _cli_batch_unsupported_hint()

@@ -183,3 +183,40 @@ def test_map_sources_missing_output(tmp_path: Path):
     src = tmp_path / "b.ARW"
     src.write_bytes(b"x")
     assert map_sources_to_outputs([str(src)]) == {}
+
+
+def test_cancel_on_exit_names_stuck_pids():
+    import dxo_pureraw
+
+    text = "BackgroundProcessing::AgentTarget::runThreadGraph: Processing Cancelled"
+    advice = dxo_pureraw._cancel_on_exit_advice(text, [22008, 29164])
+    assert "22008" in advice and "29164" in advice
+    assert "不是 Lightroom" not in advice
+    plain = dxo_pureraw._cancel_on_exit_advice(text, [])
+    assert "不是 Lightroom 还没打开" in plain
+    assert dxo_pureraw._cancel_on_exit_advice("ExitCause=2", []) == ""
+    assert "异常退出" in dxo_pureraw._exit_code_text(-1073740791)
+
+
+def test_windowless_remnant_does_not_block_launch():
+    """无线程、无窗口的残留（打不开也一样）不应挡住 Lightroom 插件启动。"""
+    import dxo_pureraw
+
+    assert dxo_pureraw._pureraw_blocks_launch(0, 0, None) is False
+    assert dxo_pureraw._pureraw_blocks_launch(8, 1, 259) is True
+    assert dxo_pureraw._pureraw_blocks_launch(3, 0, 0) is False
+
+
+def test_stale_single_instance_lock_removed(tmp_path: Path, monkeypatch):
+    import dxo_pureraw
+
+    monkeypatch.setenv("TEMP", str(tmp_path))
+    monkeypatch.setenv("TMP", str(tmp_path))
+    live = tmp_path / "qtsingleapp-DxOPur-55f8-1-lockfile"
+    stale = tmp_path / "qtsingleapp-DxOPur-6026-1-lockfile"
+    live.write_bytes(b"")
+    stale.write_bytes(b"")
+    removed = dxo_pureraw._clear_stale_pureraw_locks({0x55F8})
+    assert removed == ["qtsingleapp-DxOPur-6026-1-lockfile"]
+    assert live.is_file()
+    assert not stale.exists()

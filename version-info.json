@@ -1,6 +1,6 @@
 {
   "name": "鸟类检测与识别",
-  "version": "2.2.9a",
+  "version": "2.2.16a",
   "description": "AI驱动的连拍照片智能处理系统 - 支持GUI和CLI双界面",
   "author": "WorkBuddy",
   "category": "AI/图像处理",
@@ -19,7 +19,7 @@
     "macOS",
     "Linux"
   ],
-  "release_date": "2026-11-21",
+  "release_date": "2026-11-25",
   "entry_points": {
     "gui": "python src/birdy_gui.py",
     "cli": "python src/birdy_cli.py"
@@ -37,6 +37,30 @@
     "GUI 输出根目录按相片文件夹名自动生成 screened/classification/reports 子目录"
   ],
   "changelog": {
+    "2.2.16a": [
+      "鸟体检测与视频追踪改为 models/birdy11n.pt，该文件纳入 Git LFS，仓库不再分发 bird-seg.pt。清晰度工具在没有分割掩膜时按鸟框计分"
+    ],
+    "2.2.15a": [
+      "鸟检默认改用 models/birdy11n.pt（YOLO11n 重训，单类）。马銮湾随机 10 张上它少把水葫芦当鸟，并补上 bird-seg 漏掉的鸭和秧鸡；文件缺失或过小时仍用 bird-seg.pt。无分割掩膜时对焦计分走已有的 hybrid 回退"
+    ],
+    "2.2.14a": [
+      "本机 Ultralytics 从 8.4.23 升到 8.4.218。predict() 的 quantize 从 8.4.80 起可用，与鸟检调用一致。requirements.txt 下限改为 ultralytics>=8.4.80；更早的安装仍回退 half"
+    ],
+    "2.2.13a": [
+      "连拍鸟检在不认 quantize 的 Ultralytics 上会抛 SyntaxError，回退没接住，每张鸟体面积变成 0 后被一票否决。马銮湾 4039 张因此保留 0 张。现在 SyntaxError 与 TypeError 一样回退到 half"
+    ],
+    "2.2.12a": [
+      "轨迹平滑改为按里程半径（默认 10 m）：先按累计里程分箱取坐标均值，再做 2 轮 Chaikin，削掉 GPS 抖动与原地小幅来回；实测 11.6 km 轨迹累计转向量 8788°/km → 1236°/km，偏离中位 1.8 m / P95 4.6 m，出图点数 21368 → 2328。半径由 track_map._TRACK_SMOOTH_RADIUS_M 控制",
+      "轨迹线宽加倍：底图 2.8 → 5.6 px，无底图网格图 2.2 → 4.4 px",
+      "鸟图行间距缩小 1/3：同一记录点的鸟图更集中，点位之间更易分辨；行间余量按（圆间距 + 鸟名净空 + 半个字高）×2/3 计算，鸟名仍不会压到上一行",
+      "观测点改为洋红 #C026D3（原与轨迹同为橙色 #E67E22），直径放大 1/4（面积 4.0 → 6.25，4K 导出 29 → 36 px）"
+    ],
+    "2.2.11a": [
+      "插件调用在降噪刚开始就被取消时，不再提示 Lightroom 还在打开，也不再空转重试。若还有结束被拒绝、没有窗口的 PureRawv6.exe，日志会写出 PID，需用管理员任务管理器结束或重启后再跑"
+    ],
+    "2.2.10a": [
+      "没有窗口、线程数为 0 的 PureRAW 残留不再被当成托盘实例。关不掉也不再整批放弃，继续打开 Lightroom 并用插件调用；同时清掉 PID 已退出的 qtsingleapp 空锁"
+    ],
     "2.2.9a": [
       "鸟检不再逐张刷 half 弃用警告：Ultralytics 8.4 起 predict() 的 half 改名为 quantize。yolo_predict_with_imgsz 先传 quantize，旧版抛 TypeError 时回退 half 并缓存，后续不再重复探测"
     ],

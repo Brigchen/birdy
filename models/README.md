@@ -10,7 +10,7 @@ git lfs pull
 
 | 文件 | 用途 | 约大小 |
 | ---- | ---- | ------ |
-| `bird-seg.pt` | YOLOv8 鸟体检测与分割 | 88 MB |
+| `birdy11n.pt` | YOLO11n 鸟体检测 | 约 5 MB |
 | `bird_iden_res34.pth` | ResNet34 本地物种分类 | 103 MB |
 | `bird_info.json` | 物种索引与名称映射（普通 Git 文件） | < 1 MB |
 

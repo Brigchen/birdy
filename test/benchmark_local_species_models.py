@@ -5,7 +5,7 @@
 
 流程：
   1. 从已人工审核的 classification 目录读取 ground truth（物种 = 目录层级第 4 级中文名）
-  2. bird-seg.pt 检测鸟体并裁剪（与主流程一致）
+  2. birdy11n.pt 检测鸟体并裁剪（与主流程一致）
   3. 两套路权重分别推理 + 地理约束 + 可选「未知种类阈值」
   4. 汇总准确率、未知率，给出不同 geo / 阈值下的使用建议
 
@@ -56,7 +56,7 @@ from ultralytics import YOLO  # noqa: E402
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 _DEFAULT_GT = r"D:\Birds_Transfer_Station_Level2\classification_20260504-浦口"
-_DEFAULT_SEG = _REPO / "models" / "bird-seg.pt"
+_DEFAULT_SEG = _REPO / "models" / "birdy11n.pt"
 
 
 def _normalize_species_name(name: str) -> str:
@@ -347,7 +347,7 @@ def recommend_configs(summary: List[Dict[str, Any]]) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description="本地物种模型 GT 对比评测")
     ap.add_argument("--gt-dir", default=_DEFAULT_GT, help="classification ground truth 根目录")
-    ap.add_argument("--bird-seg", default=str(_DEFAULT_SEG), help="bird-seg.pt 路径")
+    ap.add_argument("--bird-seg", default=str(_DEFAULT_SEG), help="鸟体检测权重路径（默认 birdy11n.pt）")
     ap.add_argument("--bird-conf", type=float, default=0.5, help="鸟体检测置信度阈值")
     ap.add_argument("--limit", type=int, default=0, help="最多评测张数（0=全部）")
     ap.add_argument(

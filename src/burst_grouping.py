@@ -462,8 +462,9 @@ def detect_birds_in_image(image_path: str, conf: float = 0.25) -> List[Dict]:
     try:
         from ultralytics import YOLO
         
-        # 使用默认的yolov8x模型
-        model_path = PROJECT_ROOT / "models" / "bird-seg.pt"
+        from detect_bird_and_eye import resolve_bird_model_path
+
+        model_path = Path(resolve_bird_model_path(PROJECT_ROOT))
         model = YOLO(str(model_path))
         
         results = model(image_path, conf=conf, verbose=False)
@@ -609,8 +610,9 @@ def get_or_load_model(force_reload: bool = False):
         return MODEL_CACHE
     
     try:
-        # model = YOLO("yolov8x.pt")
-        model_path = PROJECT_ROOT / "models" / "bird-seg.pt"
+        from detect_bird_and_eye import resolve_bird_model_path
+
+        model_path = Path(resolve_bird_model_path(PROJECT_ROOT))
         model = YOLO(str(model_path))
         MODEL_CACHE = model
         return model

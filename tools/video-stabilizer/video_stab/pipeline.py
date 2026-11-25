@@ -15,7 +15,7 @@ import cv2
 from . import ffmpeg_util
 from .media import crop_video_rect, fit_even_rect, norm_to_pixels
 from .options import StabilizeOptions
-from .paths import default_bird_seg_model, default_output_dir
+from .paths import default_bird_model, default_output_dir
 from .track import run_track_stabilizer
 from .tripod import run_virtual_tripod
 
@@ -156,11 +156,11 @@ def stabilize_file(
         elif opts.mode == "track":
             model = opts.bird_model
             if not model:
-                dm = default_bird_seg_model()
+                dm = default_bird_model()
                 model = str(dm) if dm.is_file() else None
             engine = opts.track_engine
             if engine == "yolo" and not (model and os.path.isfile(model)):
-                _log("未找到 bird-seg 模型，回退框跟踪", log)
+                _log("未找到 birdy11n.pt，回退框跟踪", log)
                 engine = "csrt"
             _log(f"模式: 追踪稳定器 ({engine})", log)
             run_track_stabilizer(

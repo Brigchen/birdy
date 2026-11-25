@@ -19,8 +19,8 @@
 
 提供 **PyQt5 图形界面** 与 **命令行** 两种使用方式，既可交互式操作，也可用于脚本化批处理。
 
-> **当前发布版本**：**2.2.9a**（Python 版；Windows 安装版另行编号，之后各自升级）  
-> **版本发布日期**：**2026-11-21**（与根目录 `**version-info.json**` 中的 `version`、`release_date` 保持一致；后续迭代以此文件为准。）  
+> **当前发布版本**：**2.2.16a**（Python 版；Windows 安装版另行编号，之后各自升级）
+> **版本发布日期**：**2026-11-25**（与根目录 `**version-info.json**` 中的 `version`、`release_date` 保持一致；后续迭代以此文件为准。）
 > **一页上手**：[`docs/Birdy-一页使用说明.html`](docs/Birdy-一页使用说明.html)（可浏览器打开或打印为 PDF）。  
 > **许可**：整体以仓库 **LICENSE** 为准；项目基于开源协议发布，**仅限爱好者、公益、科研等非盈利用途**，请勿用于商业用途。涉及第三方组件（如 Ultralytics YOLOv8 / PyQt5）时，也请同时遵守其各自许可证要求。请勿将含真实 API Key 的配置文件公开分发。  
 > **GUI**：界面依赖 **PyQt5**，请遵守 [PyQt5 / Riverbank 的许可条款](https://www.riverbankcomputing.com/software/pyqt/)（通常为 GPL v3，或商业授权）。
@@ -32,7 +32,7 @@
 | 步骤 | 操作 | 说明 |
 | ---- | ---- | ---- |
 | 1 | `pip install -r requirements.txt` | 见下文「快速开始」 |
-| 2 | `git lfs pull` | 拉取 `models/bird-seg.pt`、`bird_iden_res34.pth`（约 200 MB） |
+| 2 | `git lfs pull` | 拉取 `models/birdy11n.pt`、`bird_iden_res34.pth` |
 | 3 | 填写 API Key（按需） | 见下表；**连拍 + 本地物种识别**可不配置任何 Key |
 | 4 | 选择图片文件夹并开始处理 | GPX 为**可选**（仅 GPS 按轨迹写入 / 轨迹图时需要自备） |
 
@@ -62,7 +62,7 @@
 
 | 文件 | 用途 | 仓库状态 |
 | ---- | ---- | -------- |
-| `bird-seg.pt` | 鸟体检测与分割 | **已纳入**（Git LFS，约 88 MB） |
+| `birdy11n.pt` | 鸟体检测（YOLO11n） | **已纳入**（Git LFS，约 5 MB） |
 | `bird_iden_res34.pth` | 本地物种识别（ResNet34） | **已纳入**（Git LFS，约 103 MB） |
 | `bird_info.json` | 物种索引与名称映射 | **已纳入**（普通 Git 文件） |
 
@@ -72,7 +72,7 @@
 
 | 文件                | 用途                | 兼容规格（最低要求）                                                                                                                                                                                               |
 | ----------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `birdeye.pt`      | 鸟眼检测（可选）          | **Ultralytics YOLO v8 `.pt`** 权重（与项目依赖 `ultralytics>=8.0.0` 一致），可被 `YOLO(path)` 直接加载；推理结果需提供边界框（同上 `boxes.*` 字段）。建议训练为鸟眼目标检测模型（单类或少类均可）。                                                                 |
+| `birdeye.pt`      | 鸟眼检测（可选）          | **Ultralytics YOLO v8 `.pt`** 权重（与项目依赖 `ultralytics>=8.4.80` 一致），可被 `YOLO(path)` 直接加载；推理结果需提供边界框（同上 `boxes.*` 字段）。建议训练为鸟眼目标检测模型（单类或少类均可）。                                                                 |
 | `bird_iden_efficient_b0.pt` | 本地物种识别（EfficientNet-B0） | **TorchScript**（`torch.jit.load`），与 `bird_info.json` 配套。 |
 
 
@@ -140,12 +140,12 @@ GPU 用户建议先到 [pytorch.org](https://pytorch.org) 安装匹配 CUDA 的 
 
 ### 2. 模型文件
 
-克隆仓库并 **`git lfs pull`** 后，`**models/**` 下已含 **鸟体检测**（`bird-seg.pt`）与 **ResNet34 物种识别**（`bird_iden_res34.pth`）及 **`bird_info.json`**。可选文件需自行放置：
+克隆仓库并 **`git lfs pull`** 后，`**models/**` 下已含 **鸟体检测**（`birdy11n.pt`）与 **ResNet34 物种识别**（`bird_iden_res34.pth`）及 **`bird_info.json`**。可选文件需自行放置：
 
 
 | 文件                                   | 用途               | 仓库 |
 | ------------------------------------ | ---------------- | ---- |
-| `bird-seg.pt`                        | 鸟体检测             | 已含（LFS） |
+| `birdy11n.pt`                        | 鸟体检测             | 已含（LFS） |
 | `bird_iden_res34.pth` + `bird_info.json` | 本地物种分类（ResNet34） | 已含（LFS + JSON） |
 | `bird_iden_efficient_b0.pt`          | 本地物种分类（EfficientNet-B0） | 需自备 |
 | `birdeye.pt`                         | 鸟眼检测（可选）         | 需自备 |
@@ -209,7 +209,7 @@ birdy-skill/
 ├── requirements.txt
 ├── version-info.json             # 版本与变更摘要
 ├── start_gui.bat / start_gui.sh
-├── models/                    # 模型文件（bird-seg / res34 经 Git LFS；见 models/README.md）
+├── models/                    # 模型文件（birdy11n / res34 经 Git LFS；见 models/README.md）
 ├── data/                      # 地理与物种数据（含 bird_species_list.csv 名称对照表）
 ├── resources/                 # logo 等静态资源
 ├── tools/                     # 衍生独立工具（如 BIRDY-观鸟地图）

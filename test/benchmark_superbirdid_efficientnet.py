@@ -49,7 +49,7 @@ from benchmark_local_species_models import (  # noqa: E402
 )
 
 _DEFAULT_GT = r"D:\Birds_Transfer_Station_Level2\classification_20260504-浦口"
-_DEFAULT_SEG = _REPO / "models" / "bird-seg.pt"
+_DEFAULT_SEG = _REPO / "models" / "birdy11n.pt"
 _SB_ROOT = Path(r"C:\Users\brigc\WorkBuddy\python\SuperbirdID\superbirdid-master")
 _SB_ENC = _SB_ROOT / "birdid2024.pt.enc"
 _SB_PT = _SB_ROOT / "weights" / "birdid2024.pt"

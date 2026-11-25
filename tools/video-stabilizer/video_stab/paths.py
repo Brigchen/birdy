@@ -36,8 +36,8 @@ def bundled_ffmpeg() -> Path:
     return _REPO_ROOT / "bin" / "ffmpeg.exe"
 
 
-def default_bird_seg_model() -> Path:
-    return _REPO_ROOT / "models" / "bird-seg.pt"
+def default_bird_model() -> Path:
+    return _REPO_ROOT / "models" / "birdy11n.pt"
 
 
 def find_window_icon() -> Path | None:

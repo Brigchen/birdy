@@ -5,7 +5,7 @@
 | 模式 | 用途 | 默认实现 |
 |------|------|----------|
 | **三脚架固定视角** | 背景/地平线钉死，只消手抖 | 光流 + 首帧仿射锚点；可选 FFmpeg `libvidstab` `opttripod` |
-| **追踪稳定器** | 目标鸟保持在画面中心 | YOLO `bird-seg.pt` + ByteTrack；无模型时用框跟踪（CSRT，OpenCV 5 为 MIL） |
+| **追踪稳定器** | 目标鸟保持在画面中心 | YOLO `birdy11n.pt`；无模型时用框跟踪（CSRT，OpenCV 5 为 MIL） |
 
 ## 快速开始
 
@@ -30,7 +30,7 @@ python -m video_stab --gui
 GUI 里可选择文件或目录（可选含子目录），追踪模式下在预览画面拖拽框选目标。按钮 **创建桌面快捷方式** 会在当前用户桌面生成「观鸟录像稳定」，用 `pythonw` 打开本 GUI。
 
 - Windows 可自动使用仓库 `bin/ffmpeg.exe`（Git LFS）合并原音轨。
-- 追踪模式默认加载 `models/bird-seg.pt`（与 Birdy 鸟检相同）。
+- 追踪模式默认加载 `models/birdy11n.pt`（与 Birdy 鸟检相同）。
 
 输出固定在 `C:\Users\brigc\Pictures\watermarked`。
 
@@ -64,7 +64,7 @@ GUI 里可选择文件或目录（可选含子目录），追踪模式下在预�
 | **SiamRPN / NanoTrack** 等单目标跟踪 | 中 | 专盯一个 ID | 额外模型；观鸟多鸟场景弱 | 后续可选 |
 | 纯光流质心 | 低 | 快 | 背景干扰大 | 不采用 |
 
-**推荐**：有 `bird-seg.pt` 时用 **YOLO 跟踪**；临时无模型时用 **CSRT + 画面中心 40% 初始框**（需鸟大致在中心）。
+**推荐**：有 `birdy11n.pt` 时用 **YOLO 跟踪**；临时无模型时用 **CSRT + 画面中心 40% 初始框**（需鸟大致在中心）。
 
 ### 其他可扩展
 
@@ -88,8 +88,8 @@ input.mp4
 
 ## 依赖
 
-见 `requirements.txt`。追踪模式需要 `torch` + `ultralytics` 及 `models/bird-seg.pt`（Birdy LFS）。
+见 `requirements.txt`。追踪模式需要 `torch` + `ultralytics` 及 `models/birdy11n.pt`（Birdy LFS）。
 
 ## 打包分享
 
-压缩整个 `video-stabilizer/` 目录；接收方在 Birdy 仓库根附近保留 `bin/ffmpeg.exe` 与 `models/bird-seg.pt`，或自行安装系统 ffmpeg / 指定 `--bird-model`。
+压缩整个 `video-stabilizer/` 目录；接收方在 Birdy 仓库根附近保留 `bin/ffmpeg.exe` 与 `models/birdy11n.pt`，或自行安装系统 ffmpeg / 指定 `--bird-model`。
