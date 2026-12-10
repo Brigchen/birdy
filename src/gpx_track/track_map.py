@@ -30,6 +30,8 @@ from matplotlib.offsetbox import (
 )
 from PIL import Image, ImageDraw, ImageFilter
 
+from common_species_list import load_common_species, normalize_species_name
+
 from .amap_basemap import (
     fetch_amap_basemap_rgba,
     fit_lon_to_aspect,
@@ -663,9 +665,9 @@ class KeyPlace:
 _KEY_PLACE_SPLIT = re.compile(r"[;；\n、]+")
 _KEY_PLACE_COMMA = re.compile(r"[,，]")
 # 地点标注：钴蓝，区别于鸟名深绿/白字与橙色定位点
-_KEY_PLACE_COLOR = "#1A5276"
-_KEY_PLACE_COLOR_DARK = "#5DADE2"
-_KEY_PLACE_LABEL_HEIGHT_DIV = 86.0  # 小于鸟名除数 → 地名字略大于鸟名
+# 地点标注：菱形与地名同一亮黄色，配深色描边，在浅色底图和卫星底图上都立得住
+_KEY_PLACE_LABEL_COLOR = "#FFE14D"
+_KEY_PLACE_LABEL_HEIGHT_DIV = 86.0 / 1.5  # 小于鸟名除数 → 地名字比鸟名大；再放大 1/2
 
 
 def split_key_place_queries(text: str) -> List[str]:
@@ -1506,6 +1508,51 @@ def _draw_map_attribution(
     )
 
 
+def _common_species_hidden_note(
+    names: Sequence[str], *, limit: int = 6
+) -> str:
+    """右下角提示：按本次实际被隐藏的鸟种生成，而不是固定示例。"""
+    cleaned: List[str] = []
+    for raw in names:
+        name = str(raw or "").strip()
+        if name and name not in cleaned:
+            cleaned.append(name)
+    if not cleaned:
+        return ""
+    shown = cleaned[: max(1, int(limit))]
+    tail = "等" if len(cleaned) > len(shown) else ""
+    return f"注：隐藏了极常见的鸟种（如{'、'.join(shown)}{tail}）"
+
+
+def _draw_map_common_species_note(
+    ax,
+    text: str,
+    *,
+    basemap_style: str = "normal",
+    on_basemap: bool = True,
+    elev_south_frac: float = 0.0,
+) -> None:
+    """右下角说明：隐藏了哪些常见种（跟随本次实际出现的鸟种）。"""
+    if not text:
+        return
+    typo = _map_typography(ax)
+    text_color, _, use_stroke = _map_ink(basemap_style, on_basemap=on_basemap)
+    y = (ELEV_PANEL_TOP_AXES + 0.012) if elev_south_frac > 0 else 0.010
+    ax.text(
+        1.0 - MAP_MARGIN_TITLE_X,
+        y,
+        text,
+        transform=ax.transAxes,
+        ha="right",
+        va="bottom",
+        fontsize=typo["attribution_pt"] * 1.18,
+        color=text_color,
+        alpha=0.92,
+        zorder=44,
+        path_effects=_map_text_effects(use_stroke=use_stroke),
+    )
+
+
 def _text_width_factor(text: str) -> float:
     """中文近似方块字，宽度按字号估算，避免避让框偏窄。"""
     if not text:
@@ -1739,6 +1786,7 @@ def _draw_map_chrome(
     use_gcj: bool = True,
     elev_south_frac: float = 0.0,
     east_up: bool = False,
+    common_species_note: str = "",
 ) -> None:
     """标题 / Logo / 种鸟数最后放置：先对称试顶角，再各自避让。"""
     elev_panel_top = ELEV_PANEL_TOP_AXES if elev_south_frac > 0 else 0.0
@@ -1809,6 +1857,13 @@ def _draw_map_chrome(
         y_title_top=title_layout.y_top if title_layout is not None else (
             1.0 - MAP_MARGIN_TITLE_Y
         ),
+    )
+    _draw_map_common_species_note(
+        ax,
+        common_species_note,
+        basemap_style=basemap_style,
+        on_basemap=on_basemap,
+        elev_south_frac=elev_south_frac,
     )
 
 
@@ -2642,15 +2697,95 @@ _GPS_CLUSTER_MAX_COLS = 8
 # 记录点 ≥4 个时左右都要摆块，列数封顶 5，避免 8 列大块把两侧挤出画布
 _GPS_CLUSTER_CROWDED_MAX_COLS = 5
 _GPS_CLUSTER_CROWDED_MIN = 4
-_GPS_DOT_COLOR = "#E67E22"
-# 鸟图指示线与轨迹、记录点区分开
-_LEADER_COLOR = "#5DADE2"
+# 观测点用洋红，与轨迹（橙/蓝）、起止点（绿/红）区分开
+_GPS_DOT_COLOR = "#C026D3"
 # 只把几乎同一地点的鸟并成一簇；去重半径不再用来把整段路线收成一个点
 _LAYOUT_CLUSTER_KM = 0.03
 # 同行鸟图圆心距 = 直径 + gap；gap 为直径的 2/5（相对原先 1/5 再加大 1/5）
 _THUMB_GAP_RATIO = 0.4
-# 定位圆点相对历史默认直径放大 100%（面积 ×4）
-_GPS_DOT_AREA_SCALE = 4.0
+# 定位圆点相对历史默认直径放大 150%（直径 ×2.5，面积 ×6.25）
+_GPS_DOT_AREA_SCALE = 6.25
+
+
+@dataclass
+class _RoutePlacementHint:
+    progress: float
+    outward_x: float = 0.0
+    outward_y: float = 0.0
+    is_loop: bool = False
+
+
+def _route_placement_hint(
+    ax,
+    anchor: Tuple[float, float],
+    track_xy: Sequence[Tuple[float, float]],
+) -> _RoutePlacementHint:
+    """返回观测点沿轨迹的累计里程，以及远离轨迹/环心的方向（屏幕像素）。
+
+    路线顺序用于决定布局先后；外法向用于让图块尽量位于轨迹外侧。
+    环形路线以环心到锚点的径向为外方向；往返路线以首次匹配路段的
+    固定一侧为准，避免同一路段往返时图块在两侧跳变。
+    """
+    if len(track_xy) < 2:
+        return _RoutePlacementHint(0.0)
+    pts = [ax.transData.transform(p) for p in track_xy]
+    ap = ax.transData.transform(anchor)
+    apx, apy = float(ap[0]), float(ap[1])
+    cum = [0.0]
+    for a, b in zip(pts, pts[1:]):
+        cum.append(cum[-1] + math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1])))
+    best_d = float("inf")
+    best_t = 0.0
+    best_i = 0
+    best_proj = (float(pts[0][0]), float(pts[0][1]))
+    best_tangent = (1.0, 0.0)
+    for i, (a, b) in enumerate(zip(pts, pts[1:])):
+        ax0, ay0 = float(a[0]), float(a[1])
+        dx, dy = float(b[0]) - ax0, float(b[1]) - ay0
+        l2 = dx * dx + dy * dy
+        t = 0.0 if l2 <= 1e-9 else max(0.0, min(1.0, ((apx - ax0) * dx + (apy - ay0) * dy) / l2))
+        qx, qy = ax0 + t * dx, ay0 + t * dy
+        d = math.hypot(apx - qx, apy - qy)
+        if d < best_d:
+            best_d, best_t, best_i = d, t, i
+            best_proj = (qx, qy)
+            length = math.sqrt(l2) or 1.0
+            best_tangent = (dx / length, dy / length)
+    progress = cum[best_i] + best_t * (cum[best_i + 1] - cum[best_i])
+    tx, ty = best_tangent
+    left = (-ty, tx)
+
+    total = cum[-1]
+    first_last = math.hypot(float(pts[-1][0]) - float(pts[0][0]), float(pts[-1][1]) - float(pts[0][1]))
+    # 闭合轨迹直接判环；只有拍摄点而缺少最后一段 GPX 时，首尾缺口可能较大，
+    # 用多边形面积区分“近似环线”和“原路往返”（后者面积接近 0）。
+    area2 = 0.0
+    for a, b in zip(pts, pts[1:]):
+        area2 += float(a[0]) * float(b[1]) - float(b[0]) * float(a[1])
+    area_ratio = abs(area2) * 0.5 / (total * total) if total > 1e-6 else 0.0
+    closed = total > 1.0 and (
+        first_last <= max(24.0, total * 0.10)
+        or (first_last <= total * 0.45 and area_ratio >= 0.012)
+    )
+    if closed:
+        cx = sum(float(p[0]) for p in pts) / len(pts)
+        cy = sum(float(p[1]) for p in pts) / len(pts)
+        ox, oy = apx - cx, apy - cy
+        if math.hypot(ox, oy) < 4.0:
+            ox, oy = left
+    else:
+        cx = sum(float(p[0]) for p in pts) / len(pts)
+        cy = sum(float(p[1]) for p in pts) / len(pts)
+        rx, ry = apx - cx, apy - cy
+        dot = rx * left[0] + ry * left[1]
+        ox, oy = left if dot >= 0 else (-left[0], -left[1])
+    norm = math.hypot(ox, oy)
+    if norm > 1e-6:
+        ox, oy = ox / norm, oy / norm
+    else:
+        ox, oy = 0.0, 0.0
+    _ = best_proj
+    return _RoutePlacementHint(progress, ox, oy, closed)
 
 
 @dataclass
@@ -2743,7 +2878,10 @@ def _cluster_grid_metrics(
     _, oy_pt, _, _ = _cluster_label_xytext(0, label_fs, thumb_diameter, dpi=dpi)
     label_clear_px = float(oy_pt) * float(dpi) / 72.0
     label_h = max(float(label_fs) * dpi / 72.0 * 1.2, d * 0.2)
-    row_step = d + gap + label_clear_px + label_h * 0.5
+    # 下一行圆图必须让开上一行鸟名的完整高度。旧系数 2/3 在小图、
+    # 长鸟名和高 DPI 下会出现“上一行文字压进下一行圆图”的交叉块。
+    row_gap = gap + label_clear_px + label_h * 0.5
+    row_step = d + row_gap
     lead_px = gap + d * 0.5
     return col_step, row_step, lead_px, gap, label_h
 
@@ -2981,6 +3119,7 @@ def _choose_cluster_placement(
     track_xy: Sequence[Tuple[float, float]] = (),
     max_cols: Optional[int] = None,
     species_names: Sequence[str] = (),
+    route_hint: Optional[_RoutePlacementHint] = None,
 ) -> Tuple[int, int, List[Tuple[float, float]], List[int]]:
     """
     选摆放方向与列数。左右都有空时优先水平居中骑在记录点两侧（orient=v），
@@ -3009,12 +3148,21 @@ def _choose_cluster_placement(
         col_cap,
         _max_cols_on_side(ax, anchor, 1, count, thumb_diameter, label_fs),
     )
+    if route_hint is not None and (abs(route_hint.outward_x) + abs(route_hint.outward_y)) > 0:
+        # 屏幕 y 轴向上；外方向主要决定水平侧，垂直分量决定上/下优先。
+        if abs(route_hint.outward_x) >= 0.25:
+            preferred = 1 if route_hint.outward_x > 0 else -1
+        if route_hint.outward_y > 0.25:
+            v_pref = 1 if route_hint.is_loop else v_pref
+        elif route_hint.outward_y < -0.25:
+            v_pref = -1 if route_hint.is_loop else v_pref
     pref_fit = left_fit if preferred < 0 else right_fit
     other_fit = right_fit if preferred < 0 else left_fit
     # 小簇贴边且本侧放不下 3 列时改走对侧，避免挤成两列竖条。
     # 大簇不要改去更空的那一侧（岸边时那往往是湖面），而是扩窗容纳优先侧。
     cramped = (
-        not ignore_fit
+        not (route_hint is not None and route_hint.is_loop)
+        and not ignore_fit
         and full_rows <= 4
         and pref_fit < min(3, full_cols)
         and other_fit > pref_fit
@@ -3060,7 +3208,10 @@ def _choose_cluster_placement(
         ordered.append(("v", 0, -v_pref))
 
     if ignore_fit:
-        o, s, vs = ordered[0]
+        if route_hint is not None and route_hint.is_loop and abs(route_hint.outward_y) > 0.55:
+            o, s, vs = "h", preferred, v_pref
+        else:
+            o, s, vs = ordered[0]
         trial, row_first = _layout_cluster_thumb_grid(
             ax, anchor, count, s, thumb_diameter, label_fs,
             max_cols=full_cols, v_side=vs, orient=o,
@@ -3096,12 +3247,21 @@ def _choose_cluster_placement(
             int,
             int,
             int,
+            float,
+            int,
+            int,
             int,
             List[Tuple[float, float]],
             List[int],
         ]
     ] = []
     for rank, (o, s, vs, cols) in enumerate(candidates):
+        route_penalty = 0
+        if route_hint is not None and track_xy:
+            if s != preferred and o == "h":
+                route_penalty += 2
+            if vs and route_hint.is_loop and route_hint.outward_y * vs < -0.2:
+                route_penalty += 1
         trial, row_first = _layout_cluster_thumb_grid(
             ax, anchor, count, s, thumb_diameter, label_fs,
             max_cols=cols, v_side=vs, orient=o,
@@ -3135,6 +3295,7 @@ def _choose_cluster_placement(
                 overlap_area,
                 reduced,
                 off,
+                route_penalty,
                 rank,
                 s,
                 cols,
@@ -3142,9 +3303,12 @@ def _choose_cluster_placement(
                 row_first,
             )
         )
-    scored.sort(key=lambda t: (t[0], t[1], t[2], t[3], t[4], t[5]))
+    if route_hint is not None and route_hint.is_loop:
+        scored.sort(key=lambda t: (t[0], t[6], t[1], t[2], t[3], t[4], t[5]))
+    else:
+        scored.sort(key=lambda t: (t[0], t[1], t[2], t[3], t[4], t[6], t[5]))
     best = scored[0]
-    return best[6], best[7], best[8], best[9]
+    return best[7], best[8], best[9], best[10]
 
 
 def _species_label_up_px(thumb_diameter: int, label_fs: float, dpi: float) -> float:
@@ -3582,6 +3746,56 @@ def _rects_overlap_area(
     return (x1 - x0) * (y1 - y0)
 
 
+def _seg_intersects_rect(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    rx0: float,
+    rx1: float,
+    ry0: float,
+    ry1: float,
+) -> bool:
+    """判断线段是否与矩形内部/边界相交。"""
+
+    def _code(x: float, y: float) -> int:
+        c = 0
+        if x < rx0:
+            c |= 1
+        elif x > rx1:
+            c |= 2
+        if y < ry0:
+            c |= 4
+        elif y > ry1:
+            c |= 8
+        return c
+
+    c1 = _code(x1, y1)
+    c2 = _code(x2, y2)
+    if c1 == 0 or c2 == 0:
+        return True
+    if c1 & c2:
+        return False
+    dx = x2 - x1
+    dy = y2 - y1
+    # 检查与四条边的交点
+    if abs(dx) > 1e-9:
+        for xb in (rx0, rx1):
+            t = (xb - x1) / dx
+            if 0.0 <= t <= 1.0:
+                y = y1 + t * dy
+                if ry0 <= y <= ry1:
+                    return True
+    if abs(dy) > 1e-9:
+        for yb in (ry0, ry1):
+            t = (yb - y1) / dy
+            if 0.0 <= t <= 1.0:
+                x = x1 + t * dx
+                if rx0 <= x <= rx1:
+                    return True
+    return False
+
+
 def _shift_pts(pts: List[List[float]], dx: float, dy: float) -> None:
     for p in pts:
         p[0] += dx
@@ -3685,55 +3899,6 @@ def _pack_cluster_regions(
     ) -> Tuple[float, float, float, float]:
         return (bb[0] - extra, bb[1] + extra, bb[2] - extra, bb[3] + extra)
 
-    def _seg_intersects_rect(
-        x1: float,
-        y1: float,
-        x2: float,
-        y2: float,
-        rx0: float,
-        rx1: float,
-        ry0: float,
-        ry1: float,
-    ) -> bool:
-        """判断线段是否与矩形内部/边界相交。"""
-
-        def _code(x: float, y: float) -> int:
-            c = 0
-            if x < rx0:
-                c |= 1
-            elif x > rx1:
-                c |= 2
-            if y < ry0:
-                c |= 4
-            elif y > ry1:
-                c |= 8
-            return c
-
-        c1 = _code(x1, y1)
-        c2 = _code(x2, y2)
-        if c1 == 0 or c2 == 0:
-            return True
-        if c1 & c2:
-            return False
-        dx = x2 - x1
-        dy = y2 - y1
-        # 检查与四条边的交点
-        if abs(dx) > 1e-9:
-            for xb in (rx0, rx1):
-                t = (xb - x1) / dx
-                if 0.0 <= t <= 1.0:
-                    y = y1 + t * dy
-                    if ry0 <= y <= ry1:
-                        return True
-        if abs(dy) > 1e-9:
-            for yb in (ry0, ry1):
-                t = (yb - y1) / dy
-                if 0.0 <= t <= 1.0:
-                    x = x1 + t * dx
-                    if rx0 <= x <= rx1:
-                        return True
-        return False
-
     def _region_hits_track(bb: Tuple[float, float, float, float]) -> bool:
         if not segs:
             return False
@@ -3743,6 +3908,10 @@ def _pack_cluster_regions(
         return False
 
     group_index = {id(g): i for i, g in enumerate(groups)}
+    loop_flags = [
+        _route_placement_hint(ax, layout.anchor, track_xy).is_loop
+        for layout in layouts
+    ] if track_xy else [False] * len(layouts)
 
     def _cluster_bbox(pts: Sequence[Sequence[float]]) -> Tuple[float, float, float, float]:
         idx = group_index.get(id(pts))
@@ -3755,10 +3924,71 @@ def _pack_cluster_regions(
             species_names=names,
         )
 
-    def _cluster_hits_track(pts: Sequence[Sequence[float]]) -> bool:
-        if not segs or not pts:
+    def _out_of_box(pts: Sequence[Sequence[float]]) -> bool:
+        if box is None or not pts:
             return False
-        return _region_hits_track(_inflate(_cluster_bbox(pts), track_extra))
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return (
+            min(xs) < box[0] - 0.5
+            or max(xs) > box[1] + 0.5
+            or min(ys) < box[2] - 0.5
+            or max(ys) > box[3] + 0.5
+        )
+
+    def _region_hits_anchor(pts: Sequence[Sequence[float]]) -> bool:
+        """鸟图圆面不得压住任一观测点（含自身），否则无法辨认对应锚点。"""
+        if not pts or not anchors_px:
+            return False
+        clear = pad + max(6.0, float(thumb_diameter) * 0.22)
+        for px, py in pts:
+            for axp, ayp in anchors_px:
+                if math.hypot(float(px) - axp, float(py) - ayp) < clear:
+                    return True
+        return False
+
+    def _cluster_hits_track(pts: Sequence[Sequence[float]]) -> bool:
+        """块是否压轨迹或观测点（两者都视为不可覆盖）。"""
+        if not pts:
+            return False
+        if segs and _region_hits_track(_inflate(_cluster_bbox(pts), track_extra)):
+            return True
+        return _region_hits_anchor(pts)
+
+    def _circles_clear(pts: Sequence[Sequence[float]], idx: int) -> bool:
+        """兜底判据：只要求圆面不压轨迹/观测点、圆与圆不重叠（允许鸟名略挤）。
+
+        鸟图本体是遮挡轨迹和观测点的主因；鸟名是文字，少量交叠比“看不出
+        对应哪个点”更容易接受，因此极端拥挤时用它作为最后可落位条件。
+        """
+        if not pts:
+            return False
+        for p in pts:
+            if box is not None and not (
+                box[0] <= p[0] <= box[1] and box[2] <= p[1] <= box[3]
+            ):
+                return False
+        r = pad + max(3.0, float(thumb_diameter) * 0.04)
+        if segs:
+            for px, py in pts:
+                for a, b, c, d in segs:
+                    if _point_seg_dist(px, py, a, b, c, d) < r:
+                        return False
+        for px, py in pts:
+            for axp, ayp in anchors_px:
+                if math.hypot(float(px) - axp, float(py) - ayp) < r + max(
+                    4.0, float(thumb_diameter) * 0.10
+                ):
+                    return False
+        circle_gap = max(2.0, float(thumb_diameter) * 0.05)
+        for j, other in enumerate(groups):
+            if j == idx:
+                continue
+            for px, py in pts:
+                for qx, qy in other:
+                    if math.hypot(float(px) - qx, float(py) - qy) < 2 * pad + circle_gap:
+                        return False
+        return True
 
     def _valid_position(pts: Sequence[Sequence[float]], idx: int) -> bool:
         if _cluster_hits_track(pts):
@@ -3882,16 +4112,32 @@ def _pack_cluster_regions(
             h_dir = float(layouts[idx].side or 1)
         v_dir = math.copysign(1.0, cy - ax_y) if abs(cy - ax_y) > 1.0 else 1.0
         tvx, tvy = _away_from_track(cx, cy)
-        step = max(col_step, row_step) * 0.55
-        escapes = [
-            (tvx * step, tvy * step),
-            (h_dir * col_step * 0.75, 0.0),
-            (0.0, v_dir * row_step * 0.75),
-            (-h_dir * col_step * 0.75, 0.0),
-            (0.0, -v_dir * row_step * 0.75),
-        ]
+        step = max(col_step, row_step) * 0.6
+        # 优先远离最近的观测点：鸟图压住锚点是用户最直接的“认不出对应点”来源。
+        near_ax = min(
+            anchors_px,
+            key=lambda a: math.hypot(cx - a[0], cy - a[1]),
+        )
+        adx, ady = cx - near_ax[0], cy - near_ax[1]
+        ad = math.hypot(adx, ady)
+        escapes: List[Tuple[float, float]] = []
+        if ad > 1e-6:
+            escapes.append((adx / ad * step, ady / ad * step))
+        escapes.extend(
+            [
+                (tvx * step, tvy * step),
+                (h_dir * col_step * 0.75, 0.0),
+                (0.0, v_dir * row_step * 0.75),
+                (-h_dir * col_step * 0.75, 0.0),
+                (0.0, -v_dir * row_step * 0.75),
+                (h_dir * col_step * 0.6, v_dir * row_step * 0.6),
+                (-h_dir * col_step * 0.6, v_dir * row_step * 0.6),
+                (h_dir * col_step * 0.6, -v_dir * row_step * 0.6),
+                (-h_dir * col_step * 0.6, -v_dir * row_step * 0.6),
+            ]
+        )
         for dx, dy in escapes:
-            for _ in range(28):
+            for _ in range(48):
                 if not _cluster_hits_track(pts):
                     return
                 _shift_pts(pts, dx, dy)
@@ -3926,6 +4172,9 @@ def _pack_cluster_regions(
         moved = False
         for i, pts in enumerate(groups):
             if not pts:
+                continue
+            if i < len(loop_flags) and loop_flags[i]:
+                # 环形路线已经按径向外侧摆放，不再向锚点回收，避免被拉回环心。
                 continue
             ax_x, ax_y = initial_centers[i]
             cx, cy = _cluster_center(pts)
@@ -4021,43 +4270,267 @@ def _pack_cluster_regions(
             break
     for i in range(len(groups)):
         _try_soft_clamp(i)
-    overflowed = False
-    for pts in groups:
-        if not pts or box is None:
-            continue
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        if min(xs) < box[0] - 0.5 or max(xs) > box[1] + 0.5:
-            overflowed = True
-            break
-        if min(ys) < box[2] - 0.5 or max(ys) > box[3] + 0.5:
-            overflowed = True
-            break
+    overflowed = any(_out_of_box(pts) for pts in groups)
     if overflowed:
         for pts in groups:
             _clamp_cluster_pts(pts, box)
-        for _ in range(16):
+        for _ in range(8):
+            for i in range(len(groups)):
+                if _cluster_hits_track(groups[i]):
+                    _avoid_track_for_cluster(i)
             if not _separate_clusters_one_pass():
                 break
+        # 收尾只用「安全软钳」：位置必须同时满足不压轨迹/观测点且不出界，
+        # 否则保持原位，交给缩图重排兜底；不再无脑硬钳而重新压线。
         for i in range(len(groups)):
-            if _cluster_hits_track(groups[i]):
-                _avoid_track_for_cluster(i)
-        for pts in groups:
-            _clamp_cluster_pts(pts, box)
-        for i in range(len(groups)):
-            if _cluster_hits_track(groups[i]):
-                _avoid_track_for_cluster(i)
-        for _ in range(20):
-            if not _separate_clusters_one_pass():
-                break
-        for pts in groups:
-            _clamp_cluster_pts(pts, box)
+            _try_soft_clamp(i)
 
     inv = ax.transData.inverted()
+    # 最终按轨迹顺序做一次硬分离。前面的“拉回锚点/扩窗”迭代可能把相邻
+    # 图块重新拉近；这里以完整占位盒（含鸟名）为准，保证先后顺序清楚。
+    if track_xy and len(groups) > 1:
+        hints = []
+        for layout in layouts:
+            h = _route_placement_hint(ax, layout.anchor, track_xy)
+            tx, ty = 1.0, 0.0
+            # 取当前点最近路段的屏幕切向；若不可用则按 x 方向。
+            ap = ax.transData.transform(layout.anchor)
+            best_d = float("inf")
+            for a, b in zip(track_xy, track_xy[1:]):
+                pa, pb = ax.transData.transform(a), ax.transData.transform(b)
+                dx, dy = float(pb[0]) - float(pa[0]), float(pb[1]) - float(pa[1])
+                l2 = dx * dx + dy * dy
+                t = 0.0 if l2 <= 1e-9 else max(0.0, min(1.0, ((ap[0]-pa[0])*dx+(ap[1]-pa[1])*dy)/l2))
+                qx, qy = pa[0] + t * dx, pa[1] + t * dy
+                d = math.hypot(ap[0]-qx, ap[1]-qy)
+                if d < best_d and l2 > 1e-9:
+                    best_d = d
+                    length = math.sqrt(l2)
+                    tx, ty = dx / length, dy / length
+            hints.append((h.progress, tx, ty))
+        order = sorted(range(len(groups)), key=lambda i: hints[i][0])
+        for ai in range(len(order) - 1):
+            i, j = order[ai], order[ai + 1]
+            if not groups[i] or not groups[j]:
+                continue
+            for _ in range(24):
+                bbi = _cluster_bbox(groups[i])
+                bbj = _cluster_bbox(groups[j])
+                if not _rects_overlap(bbi, bbj, gap):
+                    break
+                # 沿路线方向把后一观测点向前推；若路线近水平，则改为
+                # 垂直于路线向上错开，避免两个宽矩阵在同一纵带相交。
+                x_need = min(bbi[1], bbj[1]) - max(bbi[0], bbj[0]) + gap
+                y_need = min(bbi[3], bbj[3]) - max(bbi[2], bbj[2]) + gap
+                tx, ty = hints[j][1], hints[j][2]
+                # 宽矩阵在水平路线上往往没有前后空间；横向需要移动过大时，
+                # 直接改用垂直于路线的方向，避免反复被边界拒绝。
+                if abs(tx) >= abs(ty) and x_need < 120.0:
+                    dx = math.copysign(max(8.0, x_need * 0.55), tx or 1.0)
+                    dy = 0.0
+                else:
+                    dx = 0.0
+                    dy = math.copysign(max(8.0, y_need * 0.55), ty or 1.0)
+                if abs(tx) < 0.35:
+                    dx, dy = 0.0, max(8.0, y_need * 0.55)
+                if abs(dx) < 0.5 and abs(dy) < 0.5:
+                    dy = max(row_step, y_need + gap)
+                before = [(p[0], p[1]) for p in groups[j]]
+                _shift_pts(groups[j], dx, dy)
+                if _out_of_box(groups[j]) or _cluster_hits_track(groups[j]):
+                    _shift_pts(groups[j], -2 * dx, -2 * dy)
+                    if _out_of_box(groups[j]) or _cluster_hits_track(groups[j]):
+                        # 两个方向都会压轨迹/观测点或出界：保持原位置，
+                        # 宁可略挤也不牺牲“能对应到观测点”。
+                        for p, (bx, by) in zip(groups[j], before):
+                            p[0], p[1] = bx, by
+
+    def _relocate_cluster_near_anchor(idx: int) -> bool:
+        """围绕本簇观测点做环形搜索，找第一个不压轨迹/观测点且不重叠的位置。
+
+        前面的全局推开可能把图块推到离锚点很远的地方，反而造成新的重叠或
+        压线；这里只做“就近找回”，让鸟图始终分布在对应观测点周围。
+        """
+        pts = groups[idx]
+        if not pts:
+            return True
+        if _valid_position(pts, idx) or _circles_clear(pts, idx):
+            return True
+        n = len(pts)
+        cx = sum(p[0] for p in pts) / n
+        cy = sum(p[1] for p in pts) / n
+        offsets = [(p[0] - cx, p[1] - cy) for p in pts]
+        axp, ayp = anchors_px[idx]
+        if track_xy:
+            hint = _route_placement_hint(ax, layouts[idx].anchor, track_xy)
+            if abs(hint.outward_x) > 1e-6 or abs(hint.outward_y) > 1e-6:
+                pref = math.atan2(hint.outward_y, hint.outward_x)
+            else:
+                pref = 0.0 if (layouts[idx].side or 1) > 0 else math.pi
+        else:
+            pref = 0.0 if (layouts[idx].side or 1) > 0 else math.pi
+        bb = _cluster_bbox(pts)
+        r0 = 0.5 * math.hypot(bb[1] - bb[0], bb[3] - bb[2])
+        r0 += max(6.0, float(thumb_diameter) * 0.25)
+        if box is not None:
+            max_r = 0.5 * min(box[1] - box[0], box[3] - box[2]) * 0.95
+        else:
+            max_r = r0 * 8.0
+        step_r = max(18.0, float(thumb_diameter) * 0.45)
+        r = r0
+        while r <= max(r0, max_r) + 1e-6:
+            for delta in range(24):
+                k = (delta + 1) // 2
+                sgn = 1.0 if delta % 2 == 1 else -1.0
+                ang = pref + sgn * k * (math.pi / 12.0)
+                tx = axp + math.cos(ang) * r
+                ty = ayp + math.sin(ang) * r
+                for p, (ox, oy) in zip(pts, offsets):
+                    p[0], p[1] = tx + ox, ty + oy
+                if _valid_position(pts, idx) or _circles_clear(pts, idx):
+                    return True
+            r += step_r
+        for p, (ox, oy) in zip(pts, offsets):
+            p[0], p[1] = cx + ox, cy + oy
+        return False
+
+    # 收尾：把仍然压轨迹/压观测点/重叠的簇围绕各自锚点重新就近落位。
+    for _ in range(2):
+        all_ok = True
+        for i in range(len(groups)):
+            if not _relocate_cluster_near_anchor(i):
+                all_ok = False
+        if all_ok:
+            break
+
     for layout, pts in zip(layouts, groups):
         layout.positions = [
             (float(inv.transform(p)[0]), float(inv.transform(p)[1])) for p in pts
         ]
+
+
+def _layout_collision_count(
+    ax,
+    layouts: Sequence[_GpsClusterLayout],
+    *,
+    thumb_diameter: int,
+    label_fs: float,
+    track_xy: Sequence[Tuple[float, float]],
+) -> int:
+    """已排好的图块中，压轨迹、压观测点或相互重叠的簇数（0 表示合格）。"""
+    layouts = [layout for layout in layouts if layout.positions]
+    if not layouts:
+        return 0
+    dpi = float(ax.figure.dpi)
+    segs: List[Tuple[float, float, float, float]] = []
+    if len(track_xy) >= 2:
+        step = max(1, len(track_xy) // 280)
+        sampled = list(track_xy)[::step]
+        if sampled[-1] != track_xy[-1]:
+            sampled.append(track_xy[-1])
+        tpx = [ax.transData.transform(p) for p in sampled]
+        segs = [
+            (float(a[0]), float(a[1]), float(b[0]), float(b[1]))
+            for a, b in zip(tpx, tpx[1:])
+        ]
+    pad = _cluster_occupancy_pad_px(thumb_diameter, dpi)
+    anchor_clear = pad + max(6.0, float(thumb_diameter) * 0.22)
+    circle_gap = max(2.0, float(thumb_diameter) * 0.05)
+    anchors = [ax.transData.transform(layout.anchor) for layout in layouts]
+    centers: List[List[Tuple[float, float]]] = []
+    bad = 0
+    for layout in layouts:
+        pts_px = [ax.transData.transform(p) for p in layout.positions]
+        centers.append([(float(p[0]), float(p[1])) for p in pts_px])
+        hit = False
+        if segs:
+            for px, py in pts_px:
+                for a, b, c, d in segs:
+                    if _point_seg_dist(px, py, a, b, c, d) < pad * 0.96:
+                        hit = True
+                        break
+                if hit:
+                    break
+        if not hit:
+            for px, py in pts_px:
+                for axp, ayp in anchors:
+                    if math.hypot(float(px) - axp, float(py) - ayp) < anchor_clear:
+                        hit = True
+                        break
+                if hit:
+                    break
+        if hit:
+            bad += 1
+    for i in range(len(centers)):
+        for j in range(i + 1, len(centers)):
+            for px, py in centers[i]:
+                if any(
+                    math.hypot(px - qx, py - qy) < 2 * pad + circle_gap
+                    for qx, qy in centers[j]
+                ):
+                    bad += 1
+                    break
+    return bad
+
+
+def _fit_cluster_layouts_shrinking_thumbs(
+    ax,
+    photos: Sequence[BirdPhoto],
+    *,
+    max_markers: Optional[int],
+    thumb_diameter: int,
+    use_gcj: bool,
+    radius_km: float,
+    east_up: bool,
+    top_axes: Optional[float],
+    bottom_axes: Optional[float],
+    track_xy: Sequence[Tuple[float, float]],
+    reserved_places: Sequence[KeyPlace] = (),
+) -> Tuple[List[_GpsClusterLayout], int, float]:
+    """排布后若仍压轨迹/观测点，则逐级缩小鸟图与鸟名重排。
+
+    返回 (布局, 最终直径, 最终鸟名字号)。缩小是最后一道兜底：宁可鸟图
+    小一点，也不让圆块盖住轨迹和观测点。
+    """
+    original_label_fs = _map_typography(ax)["species_pt"]
+    original_diam = max(1, int(thumb_diameter))
+    floor_diam = max(22, int(round(original_diam * 0.40)))
+    floor_fs = max(5.5, original_label_fs * 0.68)
+    diam = original_diam
+    label_fs = original_label_fs
+    layouts: List[_GpsClusterLayout] = []
+    for _ in range(5):
+        layouts = _plan_cluster_layouts(
+            ax,
+            photos,
+            max_markers=max_markers,
+            thumb_diameter=diam,
+            use_gcj=use_gcj,
+            radius_km=radius_km,
+            east_up=east_up,
+            top_axes=top_axes,
+            bottom_axes=bottom_axes,
+            track_xy=track_xy,
+            reserved_places=reserved_places,
+            label_fs=label_fs,
+        )
+        if not layouts:
+            break
+        if _layout_collision_count(
+            ax,
+            layouts,
+            thumb_diameter=diam,
+            label_fs=label_fs,
+            track_xy=track_xy,
+        ) == 0:
+            break
+        next_diam = int(round(diam * 0.82))
+        next_fs = max(floor_fs, label_fs * 0.92)
+        if next_diam < floor_diam:
+            break
+        diam, label_fs = next_diam, next_fs
+    return layouts, diam, label_fs
+
 
 def _plan_cluster_layouts(
     ax,
@@ -4072,6 +4545,8 @@ def _plan_cluster_layouts(
     bottom_axes: Optional[float],
     track_xy: Sequence[Tuple[float, float]],
     ignore_fit: bool = False,
+    reserved_places: Sequence[KeyPlace] = (),
+    label_fs: Optional[float] = None,
 ) -> List[_GpsClusterLayout]:
     """按矩阵为每个记录点排好鸟图中心，并错开各点的占位区域。
 
@@ -4090,23 +4565,40 @@ def _plan_cluster_layouts(
     if not entries:
         return []
     groups = _cluster_photos_by_radius(entries, max(_LAYOUT_CLUSTER_KM, float(radius_km)))
-    label_fs = _map_typography(ax)["species_pt"]
+    if label_fs is None:
+        label_fs = _map_typography(ax)["species_pt"]
     dpi_plan = float(ax.figure.dpi)
     n_clusters = len(groups)
-    groups = sorted(
-        groups,
-        key=lambda g: -_cluster_block_extent_px(
-            len(g),
-            thumb_diameter,
-            label_fs,
-            dpi_plan,
-            _cluster_col_cap(n_clusters, len(g)),
-        ),
-    )
+    group_hints: Dict[int, _RoutePlacementHint] = {}
+    for group in groups:
+        anchor = _cluster_anchor_xy(group, use_gcj=use_gcj, east_up=east_up)
+        group_hints[id(group)] = _route_placement_hint(ax, anchor, track_xy)
+    if track_xy:
+        # 观测点按轨迹累计里程处理；同一位置的多鸟仍作为一个图块。
+        groups.sort(key=lambda g: group_hints[id(g)].progress)
+    else:
+        groups = sorted(
+            groups,
+            key=lambda g: -_cluster_block_extent_px(
+                len(g),
+                thumb_diameter,
+                label_fs,
+                dpi_plan,
+                _cluster_col_cap(n_clusters, len(g)),
+            ),
+        )
+        group_hints = {}
     y_bounds = _marker_center_y_bounds(
         ax, thumb_diameter, label_fs, top_axes=top_axes, bottom_axes=bottom_axes,
     )
-    occupied: List[Tuple[float, float, float, float]] = []  # 已排簇包围盒(px)
+    # 标题/关键地名先占位，鸟图排布时避开，不允许压在地名上
+    occupied: List[Tuple[float, float, float, float]] = _key_place_reserved_boxes_px(
+        ax,
+        reserved_places,
+        use_gcj=use_gcj,
+        east_up=east_up,
+        thumb_diameter=thumb_diameter,
+    )
     min_sep_px = _min_thumb_sep_px(thumb_diameter, dpi_plan)
     cluster_layouts: List[_GpsClusterLayout] = []
     for group in groups:
@@ -4118,6 +4610,7 @@ def _plan_cluster_layouts(
             track_xy=track_xy,
             max_cols=_cluster_col_cap(n_clusters, len(group)),
             species_names=names,
+            route_hint=group_hints.get(id(group)),
         )
         if positions:
             pts_px = [ax.transData.transform(p) for p in positions]
@@ -4396,6 +4889,7 @@ def _add_photo_markers(
     bottom_axes: Optional[float] = None,
     track_xy: Sequence[Tuple[float, float]] = (),
     freeze_window: bool = True,
+    reserved_places: Sequence[KeyPlace] = (),
 ) -> MapMarkerLayout:
     shown = list(photos)
     if max_markers is not None:
@@ -4414,12 +4908,12 @@ def _add_photo_markers(
     r_thumb = _thumb_radius_data(ax, thumb_diameter)
     label_color, _, use_stroke = _map_ink(basemap_style, on_basemap=on_basemap)
     label_effects = _map_text_effects(use_stroke=use_stroke)
-    leader_color = _LEADER_COLOR
+    leader_color = _GPS_DOT_COLOR  # 与观测点圆点同色
     _ = compact_labels
     _ = resolve_overlaps
     _ = radius_km
 
-    cluster_layouts = _plan_cluster_layouts(
+    cluster_layouts, thumb_diameter, label_fs = _fit_cluster_layouts_shrinking_thumbs(
         ax,
         photos,
         max_markers=max_markers,
@@ -4430,20 +4924,24 @@ def _add_photo_markers(
         top_axes=top_axes,
         bottom_axes=bottom_axes,
         track_xy=track_xy,
+        reserved_places=reserved_places,
     )
     if cluster_layouts and not freeze_window:
         if _expand_ax_to_cluster_layouts(ax, cluster_layouts, thumb_diameter):
-            cluster_layouts = _plan_cluster_layouts(
-                ax,
-                photos,
-                max_markers=max_markers,
-                thumb_diameter=thumb_diameter,
-                use_gcj=use_gcj,
-                radius_km=radius_km,
-                east_up=east_up,
-                top_axes=top_axes,
-                bottom_axes=bottom_axes,
-                track_xy=track_xy,
+            cluster_layouts, thumb_diameter, label_fs = (
+                _fit_cluster_layouts_shrinking_thumbs(
+                    ax,
+                    photos,
+                    max_markers=max_markers,
+                    thumb_diameter=thumb_diameter,
+                    use_gcj=use_gcj,
+                    radius_km=radius_km,
+                    east_up=east_up,
+                    top_axes=top_axes,
+                    bottom_axes=bottom_axes,
+                    track_xy=track_xy,
+                    reserved_places=reserved_places,
+                )
             )
     if not cluster_layouts:
         return MapMarkerLayout([], [], [])
@@ -4474,7 +4972,7 @@ def _add_photo_markers(
                 [ax_x, nearest[0]],
                 [ax_y, nearest[1]],
                 color=leader_color,
-                linewidth=1.35,
+                linewidth=2.0,
                 alpha=0.92,
                 zorder=6,
                 solid_capstyle="round",
@@ -4558,6 +5056,104 @@ def _add_photo_markers(
     )
 
 
+# 轨迹平滑半径（米）：越大越顺滑，会抹掉该尺度以下的小幅抖动与来回折返
+_TRACK_SMOOTH_RADIUS_M = 10.0
+
+
+def _arc_bin_mean_xy(
+    xs: Sequence[float],
+    ys: Sequence[float],
+    cum_m: Sequence[float],
+    bin_m: float,
+) -> Tuple[List[float], List[float]]:
+    """按累计里程等宽分箱取坐标均值（等效于等距重采样 + 盒式平滑）。"""
+    total = float(cum_m[-1]) if cum_m else 0.0
+    if total <= 0.0 or bin_m <= 0.0:
+        return list(xs), list(ys)
+    n_bins = max(1, int(math.ceil(total / bin_m)))
+    sum_x = [0.0] * n_bins
+    sum_y = [0.0] * n_bins
+    cnt = [0] * n_bins
+    for x, y, s in zip(xs, ys, cum_m):
+        k = min(n_bins - 1, int(float(s) / total * n_bins))
+        sum_x[k] += x
+        sum_y[k] += y
+        cnt[k] += 1
+    out_x = [sum_x[i] / cnt[i] for i in range(n_bins) if cnt[i] > 0]
+    out_y = [sum_y[i] / cnt[i] for i in range(n_bins) if cnt[i] > 0]
+    return out_x, out_y
+
+
+def _smooth_track_xy(
+    xs: Sequence[float],
+    ys: Sequence[float],
+    cum_m: Sequence[float],
+    iterations: int = 2,
+    radius_m: float = _TRACK_SMOOTH_RADIUS_M,
+) -> Tuple[List[float], List[float]]:
+    """两步平滑：先按里程半径做箱式平均，再做 Chaikin 角切，保留首尾端点。
+
+    cum_m 为各点累计里程（米），箱宽取 2×radius_m，只保留半径以外的走向，
+    可削掉 GPS 抖动和原地小幅来回；轨迹总体较短时按总长限幅，
+    避免几个箱子就把路线压成折线。随后 Chaikin 每轮把拐角切平。
+    """
+    px, py = list(xs), list(ys)
+    if len(px) < 3:
+        return px, py
+    total = max(0.0, float(cum_m[-1]))
+    bin_m = min(2.0 * float(radius_m), max(1.0, total / 120.0))
+    px, py = _arc_bin_mean_xy(px, py, cum_m, bin_m)
+    # 箱均值会把首尾略微内移，端点复位，保证起止标记与真实轨迹一致
+    px[0], py[0] = float(xs[0]), float(ys[0])
+    px[-1], py[-1] = float(xs[-1]), float(ys[-1])
+    if iterations <= 0 or len(px) < 3:
+        return px, py
+    for _ in range(iterations):
+        nx: List[float] = [px[0]]
+        ny: List[float] = [py[0]]
+        for i in range(len(px) - 1):
+            x0, x1 = px[i], px[i + 1]
+            y0, y1 = py[i], py[i + 1]
+            nx.append(0.75 * x0 + 0.25 * x1)
+            ny.append(0.75 * y0 + 0.25 * y1)
+            nx.append(0.25 * x0 + 0.75 * x1)
+            ny.append(0.25 * y0 + 0.75 * y1)
+        nx.append(px[-1])
+        ny.append(py[-1])
+        px, py = nx, ny
+    return px, py
+
+
+def _minutes_between(t0, t1) -> Optional[float]:
+    """两个采样时刻的间隔（分钟）；缺时间或类型不一致时返回 None。"""
+    if not isinstance(t0, datetime) or not isinstance(t1, datetime):
+        return None
+    try:
+        delta = t1 - t0
+    except TypeError:  # 一边带时区、一边不带
+        delta = t1.replace(tzinfo=None) - t0.replace(tzinfo=None)
+    return abs(delta.total_seconds()) / 60.0
+
+
+def _track_segments(track: Sequence[GpxPoint]) -> List[List[GpxPoint]]:
+    """按采样断点把轨迹切成若干段，避免两段不相接的记录被连成长直线。
+
+    判据：相邻点相距 >3 km 直接断开；相距 >500 m 且时间中断 >10 min（或没有
+    时间信息）也断开。正常连续记录（秒级采样）不会被误切。
+    """
+    if not track:
+        return []
+    segs: List[List[GpxPoint]] = [[track[0]]]
+    for a, b in zip(track, track[1:]):
+        d_m = haversine_km(a.lat, a.lon, b.lat, b.lon) * 1000.0
+        gap_min = _minutes_between(a.time, b.time)
+        if d_m > 3000.0 or (d_m > 500.0 and (gap_min is None or gap_min > 10.0)):
+            segs.append([b])
+        else:
+            segs[-1].append(b)
+    return segs
+
+
 def _draw_track_on_ax(
     ax,
     track: Sequence[GpxPoint],
@@ -4568,26 +5164,42 @@ def _draw_track_on_ax(
 ) -> None:
     if not track:
         return
-    xs = [_map_xy(p.lon, p.lat, use_gcj=use_gcj, east_up=east_up)[0] for p in track]
-    ys = [_map_xy(p.lon, p.lat, use_gcj=use_gcj, east_up=east_up)[1] for p in track]
     if on_basemap:
-        line_color, line_w, pt_c, pt_ec, z = "#E67E22", 2.8, "#FFFFFF", "#E67E22", 7
+        line_color, line_w, pt_c, pt_ec, z = "#E67E22", 5.6, "#FFFFFF", "#E67E22", 7
         start_s, end_s = 72, 72
         edge = "white"
     else:
-        line_color, line_w, pt_c, pt_ec, z = "#2980B9", 2.2, "#3498DB", None, 2
+        line_color, line_w, pt_c, pt_ec, z = "#2980B9", 4.4, "#3498DB", None, 2
         start_s, end_s = 64, 64
         edge = None
+    line_x: List[float] = []
+    line_y: List[float] = []
+    dot_x: List[float] = []
+    dot_y: List[float] = []
+    for seg in _track_segments(track):
+        xs = [_map_xy(p.lon, p.lat, use_gcj=use_gcj, east_up=east_up)[0] for p in seg]
+        ys = [_map_xy(p.lon, p.lat, use_gcj=use_gcj, east_up=east_up)[1] for p in seg]
+        cum_m = [0.0]
+        for a, b in zip(seg, seg[1:]):
+            cum_m.append(cum_m[-1] + haversine_km(a.lat, a.lon, b.lat, b.lon) * 1000.0)
+        xs, ys = _smooth_track_xy(xs, ys, cum_m)
+        if line_x:  # 段间留断口，不连直线
+            line_x.append(float("nan"))
+            line_y.append(float("nan"))
+        line_x.extend(xs)
+        line_y.extend(ys)
+        dot_x.extend(xs)
+        dot_y.extend(ys)
     ax.plot(
-        xs,
-        ys,
+        line_x,
+        line_y,
         color=line_color,
         linewidth=line_w,
         linestyle="solid",
         zorder=z,
         solid_capstyle="round",
     )
-    step = max(1, len(xs) // 80)
+    step = max(1, len(dot_x) // 80)
     kw = dict(
         c=pt_c,
         s=10 if not on_basemap else 12,
@@ -4597,19 +5209,53 @@ def _draw_track_on_ax(
     if pt_ec:
         kw["edgecolors"] = pt_ec
         kw["linewidths"] = 0.6
-    ax.scatter(xs[::step], ys[::step], **kw)
+    ax.scatter(dot_x[::step], dot_y[::step], **kw)
     ax.scatter(
-        [xs[0]], [ys[0]], c="#27AE60", s=start_s, zorder=z, edgecolors=edge
+        [line_x[0]], [line_y[0]], c="#27AE60", s=start_s, zorder=z, edgecolors=edge
     )
     ax.scatter(
-        [xs[-1]], [ys[-1]], c="#E74C3C", s=end_s, zorder=z, edgecolors=edge
+        [line_x[-1]], [line_y[-1]], c="#E74C3C", s=end_s, zorder=z, edgecolors=edge
     )
 
 
-def _key_place_ink(basemap_style: str, *, on_basemap: bool) -> Tuple[str, bool]:
-    if on_basemap and is_dark_basemap_style(basemap_style):
-        return _KEY_PLACE_COLOR_DARK, True
-    return _KEY_PLACE_COLOR, on_basemap and is_satellite_basemap_style(basemap_style)
+def _key_place_pin_area(thumb_diameter: int) -> int:
+    """菱形标记的散点面积（pt²）：直径比旧版大一倍。"""
+    return max(144, int(thumb_diameter * 1.52))
+
+
+def _key_place_reserved_boxes_px(
+    ax,
+    places: Sequence[KeyPlace],
+    *,
+    use_gcj: bool,
+    east_up: bool,
+    thumb_diameter: int,
+) -> List[Tuple[float, float, float, float]]:
+    """关键地点（菱形 + 上方地名）的显示像素占位框，供鸟图排布时避让。"""
+    if not places:
+        return []
+    dpi = float(ax.figure.dpi)
+    label_fs = _font_pt_for_line_height_px(
+        _map_typography(ax)["ax_h_px"] / _KEY_PLACE_LABEL_HEIGHT_DIV, dpi
+    )
+    pin_r = math.sqrt(_key_place_pin_area(thumb_diameter) / math.pi) * dpi / 72.0
+    step_pt = max(label_fs * 1.22, 11.0)
+    off_px = step_pt * 0.75 * dpi / 72.0
+    label_h = label_fs * dpi / 72.0 * 1.15
+    boxes: List[Tuple[float, float, float, float]] = []
+    for pl in places:
+        x, y = _map_xy(pl.lon, pl.lat, use_gcj=use_gcj, east_up=east_up)
+        px, py = ax.transData.transform((x, y))
+        half_w = max(_label_halfwidth_px(pl.name, label_fs, dpi), pin_r)
+        boxes.append(
+            (
+                float(px) - half_w,
+                float(px) + half_w,
+                float(py) - pin_r,
+                float(py) + off_px + label_h,
+            )
+        )
+    return boxes
 
 
 def _add_key_place_markers(
@@ -4624,40 +5270,34 @@ def _add_key_place_markers(
     elev_south_frac: float = 0.0,
     east_up: bool = False,
 ) -> MapMarkerLayout:
-    """绘制关键地点：蓝色菱形 + 略大于鸟名的地名；地名可 x 重叠、只靠 y 错开。"""
+    """绘制关键地点：亮黄菱形 + 更大加粗地名，菱形画在真实坐标上。
+
+    地名优先于鸟图：菱形不做避让挪位，文字只在原地上下错开（仍对准菱形），
+    只避让标题区、海拔面板和已放好的地名，不为鸟图让位。
+    """
     if not places:
         return marker_layout
     typo = _map_typography(ax)
     label_fs = _font_pt_for_line_height_px(
         typo["ax_h_px"] / _KEY_PLACE_LABEL_HEIGHT_DIV, ax.figure.dpi
     )
-    color, use_stroke = _key_place_ink(basemap_style, on_basemap=on_basemap)
-    effects = _map_text_effects(use_stroke=use_stroke) or [
-        pe.withStroke(linewidth=1.6, foreground="#FFFFFF", alpha=0.72)
+    label_color = _KEY_PLACE_LABEL_COLOR
+    effects = [
+        pe.withStroke(
+            linewidth=max(2.4, label_fs * 0.26), foreground="#14181C", alpha=0.9
+        )
     ]
-    pin_s = max(36, int(thumb_diameter * 0.38))
-    r_pin = _thumb_radius_data(ax, max(12, int(thumb_diameter * 0.28)))
+    # 菱形直径比原先大一倍（散点面积按平方计，故面积 ×4）
+    pin_s = _key_place_pin_area(thumb_diameter)
+    r_pin = _thumb_radius_data(ax, max(24, int(thumb_diameter * 0.56)))
     y_min = 0.04 + (ELEV_PANEL_TOP_AXES if elev_south_frac > 0 else 0.0)
     y_max = 0.92
     x_min, x_max = 0.03, 0.97
-    hard: List[Tuple[float, float, float, float]] = []
-    hard.extend(marker_layout.thumb_boxes_axes)
-    hard.append((0.0, 0.78, 1.0, 1.0))
+    blocks: List[Tuple[float, float, float, float]] = [(0.0, 0.78, 1.0, 1.0)]
     if elev_south_frac > 0:
-        hard.append((0.0, 0.0, 1.0, ELEV_PANEL_TOP_AXES + 0.01))
+        blocks.append((0.0, 0.0, 1.0, ELEV_PANEL_TOP_AXES + 0.01))
     place_labels: List[Tuple[float, float, float, float]] = []
 
-    pin_nudge = (
-        (0.0, 0.0),
-        (8.0, 8.0),
-        (-8.0, 8.0),
-        (8.0, -8.0),
-        (-8.0, -8.0),
-        (12.0, 0.0),
-        (-12.0, 0.0),
-        (0.0, 12.0),
-        (0.0, -12.0),
-    )
     step_pt = max(label_fs * 1.22, 11.0)
     y_offs = [step_pt * 0.75]
     for k in range(1, 18):
@@ -4672,9 +5312,9 @@ def _add_key_place_markers(
             and box[3] <= y_max
         )
 
-    def _hits_hard(box: Tuple[float, float, float, float]) -> bool:
+    def _hits_block(box: Tuple[float, float, float, float]) -> bool:
         return any(
-            _rect_overlap_axes_frac(box, ob, margin=0.006) for ob in hard
+            _rect_overlap_axes_frac(box, ob, margin=0.006) for ob in blocks
         )
 
     def _hits_place_name(box: Tuple[float, float, float, float]) -> bool:
@@ -4682,32 +5322,18 @@ def _add_key_place_markers(
             _rect_overlap_axes_frac(box, ob, margin=0.002) for ob in place_labels
         )
 
-    def _pin_free(box: Tuple[float, float, float, float]) -> bool:
-        return all(
-            not _rect_overlap_axes_frac(box, ob, margin=0.008) for ob in hard
-        )
-
     for pl in places:
-        bx, by = _map_xy(pl.lon, pl.lat, use_gcj=use_gcj, east_up=east_up)
-        px, py = bx, by
+        px, py = _map_xy(pl.lon, pl.lat, use_gcj=use_gcj, east_up=east_up)
         pin_box = _circle_box_axes_frac(ax, px, py, r_pin)
-        if not _pin_free(pin_box):
-            for ox, oy in pin_nudge[1:]:
-                nx, ny = _offset_points_to_data(ax, bx, by, ox, oy)
-                cand = _circle_box_axes_frac(ax, nx, ny, r_pin)
-                if _pin_free(cand) and _inside(cand):
-                    px, py = nx, ny
-                    pin_box = cand
-                    break
         ax.scatter(
             [px],
             [py],
             s=pin_s,
             marker="D",
-            c=color,
-            edgecolors="white",
-            linewidths=1.15,
-            zorder=10,
+            c=label_color,
+            edgecolors="#14181C",
+            linewidths=1.4,
+            zorder=12,
             clip_on=False,
         )
         chosen = (0.0, y_offs[0], "center", "bottom")
@@ -4724,7 +5350,7 @@ def _add_key_place_markers(
                 continue
             if fallback is None:
                 fallback = (0.0, oy, "center", va, box)
-            if _hits_hard(box) or _rect_overlap_axes_frac(box, pin_box, margin=0.003):
+            if _hits_block(box) or _rect_overlap_axes_frac(box, pin_box, margin=0.003):
                 continue
             chosen = (0.0, oy, "center", va)
             chosen_box = box
@@ -4742,8 +5368,9 @@ def _add_key_place_markers(
             ha=ha,
             va=va,
             fontsize=label_fs,
-            color=color,
+            color=_KEY_PLACE_LABEL_COLOR,
             fontstyle="italic",
+            fontweight="bold",
             path_effects=effects,
             zorder=11,
             annotation_clip=False,
@@ -4753,7 +5380,6 @@ def _add_key_place_markers(
         marker_layout.label_boxes_axes.append(chosen_box)
         marker_layout.thumb_boxes_axes.append(pin_box)
         place_labels.append(chosen_box)
-        hard.append(pin_box)
     return marker_layout
 
 
@@ -4781,6 +5407,8 @@ def _plot_map_ax(
     extra_photos: Sequence[BirdPhoto] = (),
     extra_drawn_paths: Optional[List[str]] = None,
     adaptive_rotate: bool = False,
+    species_count_photos: Optional[Sequence[BirdPhoto]] = None,
+    common_species_note: str = "",
 ) -> str:
     """
     绘制地图子图（高德底图 + GCJ-02 叠加）。
@@ -4789,6 +5417,7 @@ def _plot_map_ax(
     最终地图范围内时才与主照片一并绘制；实际绘制的路径追加到 extra_drawn_paths。
     """
     raw = (basemap_style or "normal").strip().lower()
+    count_photos = photos if species_count_photos is None else species_count_photos
     view_bounds = _resolve_map_view_bounds(track, photos)
     east_up = bool(
         adaptive_rotate
@@ -4885,6 +5514,7 @@ def _plot_map_ax(
                 for p in track[:: max(1, len(track) // 280)]
             ] if track else (),
             freeze_window=False,
+            reserved_places=key_places,
         )
         marker_layout = _add_key_place_markers(
             ax,
@@ -4902,7 +5532,7 @@ def _plot_map_ax(
             place,
             map_title,
             date_label,
-            draw_photos,
+            count_photos,
             marker_layout,
             track,
             logo_path=logo_path,
@@ -4912,6 +5542,7 @@ def _plot_map_ax(
             use_gcj=False,
             elev_south_frac=elev_south_frac,
             east_up=east_up,
+            common_species_note=common_species_note,
         )
         return "none"
 
@@ -4929,7 +5560,7 @@ def _plot_map_ax(
             place,
             map_title,
             date_label,
-            photos,
+            count_photos,
             None,
             track,
             logo_path=logo_path,
@@ -4938,6 +5569,7 @@ def _plot_map_ax(
             on_basemap=True,
             use_gcj=True,
             elev_south_frac=elev_south_frac,
+            common_species_note=common_species_note,
         )
         return "fallback"
 
@@ -5087,6 +5719,7 @@ def _plot_map_ax(
                 extra_photos=extra_photos,
                 extra_drawn_paths=extra_drawn_paths,
                 adaptive_rotate=adaptive_rotate,
+                common_species_note=common_species_note,
             )
             return "no_key"
     except Exception:
@@ -5165,6 +5798,7 @@ def _plot_map_ax(
             _map_xy(p.lon, p.lat, use_gcj=True, east_up=east_up)
             for p in track[:: max(1, len(track) // 280)]
         ] if track else (),
+        reserved_places=key_places,
     )
     marker_layout = _add_key_place_markers(
         ax,
@@ -5182,7 +5816,7 @@ def _plot_map_ax(
         place,
         map_title,
         date_label,
-        draw_photos,
+        count_photos,
         marker_layout,
         track,
         logo_path=logo_path,
@@ -5192,6 +5826,7 @@ def _plot_map_ax(
         use_gcj=True,
         elev_south_frac=elev_south_frac,
         east_up=east_up,
+        common_species_note=common_species_note,
     )
     return "ok"
 
@@ -6462,6 +7097,8 @@ def generate_track_maps(
     show_key_places: bool = False,
     key_places_text: str = "",
     adaptive_rotate: bool = False,
+    common_species_file: str = "",
+    hide_common_species: bool = True,
 ) -> Dict[str, str]:
     """
     生成 PNG。preview_only 时最多标注 preview_max_photos 张鸟图；预览与正式导出均为 2160×3840（4K 竖屏）像素，鸟图比例一致。
@@ -6593,8 +7230,30 @@ def generate_track_maps(
                     kept_extra.append(e)
             extra_photos = kept_extra
     n_after_dedupe = len(photos)
+    species_count_photos: List[BirdPhoto] = list(photos) + list(extra_photos)
+    common_names = (
+        load_common_species(common_species_file or None)
+        if hide_common_species
+        else set()
+    )
+    hidden_common_photos = [
+        p for p in list(photos) + list(extra_photos)
+        if normalize_species_name(p.species_cn) in common_names
+    ]
+
+    def _is_hidden_common(p: BirdPhoto) -> bool:
+        return normalize_species_name(p.species_cn) in common_names
+
+    visible_photos = [p for p in photos if not _is_hidden_common(p)]
+    visible_extra_photos = [p for p in extra_photos if not _is_hidden_common(p)]
+    n_hidden_common = len(hidden_common_photos)
+    hidden_species_names: List[str] = []
+    for ph in hidden_common_photos:
+        if ph.species_cn not in hidden_species_names:
+            hidden_species_names.append(ph.species_cn)
+    common_species_note = _common_species_hidden_note(hidden_species_names)
     n_with_gps = sum(
-        1 for p in photos if p.lat is not None and p.lon is not None
+        1 for p in visible_photos if p.lat is not None and p.lon is not None
     )
     if preview_only:
         marker_limit = preview_max_photos
@@ -6602,7 +7261,7 @@ def generate_track_maps(
         marker_limit = EXPORT_MAX_MARKERS if n_with_gps > EXPORT_MAX_MARKERS else None
 
     if marker_limit is not None and n_with_gps > marker_limit:
-        for ph in photos[marker_limit:]:
+        for ph in visible_photos[marker_limit:]:
             if ph.lat is None or ph.lon is None:
                 continue
             if preview_only:
@@ -6611,10 +7270,10 @@ def generate_track_maps(
                 reason = f"导出标注上限 {marker_limit} 张（按时间优先）"
             truncated_pairs.append((ph.path, reason))
 
-    if not track and photos:
+    if not track and visible_photos:
         track = [
             GpxPoint(time=ph.when, lat=ph.lat, lon=ph.lon, ele=ph.ele)  # type: ignore
-            for ph in photos
+            for ph in visible_photos
             if ph.lat is not None and ph.lon is not None
         ]
         track.sort(key=lambda p: p.time or datetime.min)
@@ -6692,7 +7351,7 @@ def generate_track_maps(
     basemap_status = _plot_map_ax(
         ax_map,
         track,
-        photos,
+        visible_photos,
         title_place,
         map_title=title_map,
         date_label=title_date,
@@ -6708,9 +7367,11 @@ def generate_track_maps(
         if has_elev
         else 0.0,
         key_places=key_places,
-        extra_photos=extra_photos,
+        extra_photos=visible_extra_photos,
+        species_count_photos=species_count_photos,
         extra_drawn_paths=extra_drawn_paths,
         adaptive_rotate=bool(adaptive_rotate),
+        common_species_note=common_species_note,
         **marker_kw,
     )
 
@@ -6720,7 +7381,7 @@ def generate_track_maps(
         _plot_elevation_ax(
             ax_elev,
             track,
-            photos,
+            visible_photos,
             max_markers=marker_limit,
             thumb_diameter=thumb_elev,
             align=time_align,
@@ -6778,6 +7439,8 @@ def generate_track_maps(
         f"扫描 {n_scanned} → 纳入 {n_collected} → 可标注 {n_matched}"
         f" → 去重后 {n_after_dedupe}"
     )
+    if n_hidden_common:
+        pipeline += f" → 隐藏常见种 {n_hidden_common}"
     if marker_limit is not None:
         pipeline += f" → 绘制 {min(n_with_gps, marker_limit)}"
     else:
@@ -6785,6 +7448,10 @@ def generate_track_maps(
     if extra_photos:
         pipeline += f"；补充 EXIF GPS {len(extra_drawn_paths)}"
     written["map_photo_stats"] = pipeline
+    written["map_common_species_hidden_photos"] = str(n_hidden_common)
+    if n_hidden_common:
+        written["map_common_species_file"] = str(common_species_file or "default")
+        written["map_common_species_hidden_names"] = "、".join(hidden_species_names)
     if preview_only:
         written["preview_only"] = "1"
         written["preview_max_photos"] = str(preview_max_photos)

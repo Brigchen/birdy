@@ -50,8 +50,14 @@ def setup_import_paths() -> None:
     if rt not in sys.path:
         sys.path.insert(0, rt)
     tool = str(_TOOL_DIR)
+    monorepo_src = str(_MONOREPO_SRC)
     if tool not in sys.path:
         sys.path.insert(0, tool)
+    if _MONOREPO_SRC.is_dir() and monorepo_src not in sys.path:
+        sys.path.insert(0, monorepo_src)
+    runtime_dialog_paths = _RUNTIME_DIR / "dialog_paths.py"
+    if runtime_dialog_paths.is_file() and str(_RUNTIME_DIR) not in sys.path:
+        sys.path.insert(0, str(_RUNTIME_DIR))
     os.environ["BIRDY_TOOL_DIR"] = str(_TOOL_DIR)
     os.environ.pop("BIRDY_AMAP_CONFIG", None)
 

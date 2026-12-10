@@ -20,16 +20,19 @@ def repo_root() -> Path:
 
 
 def default_output_dir() -> Path:
-    """稳定结果固定放在这个文件夹，方便和加水印成片放在一起找。"""
-    d = Path(r"C:\Users\brigc\Pictures\watermarked")
+    """稳定结果固定放在当前用户的图片目录，方便和水印成片放在一起找。"""
+    d = Path.home() / "Pictures" / "watermarked"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def setup_import_paths() -> None:
     tool = str(_TOOL_DIR)
+    src = str(_REPO_ROOT / "src")
     if tool not in sys.path:
         sys.path.insert(0, tool)
+    if (_REPO_ROOT / "src").is_dir() and src not in sys.path:
+        sys.path.insert(0, src)
 
 
 def bundled_ffmpeg() -> Path:

@@ -60,6 +60,7 @@ from .relative import rank_scene
 from .worker import MeasureWorker
 
 setup_import_paths()
+from dialog_paths import resolve_start_dir  # noqa: E402
 
 try:
     import matplotlib
@@ -620,8 +621,17 @@ class MtfMeterWindow(QMainWindow):
         self.scene_gap.setEnabled(self.scene_mode.currentData() == "time")
 
     def _browse(self, edit: QLineEdit) -> None:
-        d = QFileDialog.getExistingDirectory(self, "选择目录", edit.text().strip() or "")
+        current = edit.text().strip()
+        start = resolve_start_dir(
+            self.cfg.get("dialog_last_dir_mtf"),
+            current,
+            self.cfg.get("iso_folder", ""),
+            self.cfg.get("scene_folder", ""),
+            kind="photo",
+        )
+        d = QFileDialog.getExistingDirectory(self, "选择目录", start)
         if d:
+            self.cfg["dialog_last_dir_mtf"] = d
             edit.setText(d)
 
     def _group_keys(self) -> Tuple[str, ...]:

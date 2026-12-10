@@ -30,7 +30,10 @@ try:
         QCompleter,
         QSizePolicy, QSlider, QShortcut, QProgressDialog, QListWidget,
     )
-    from PyQt5.QtCore import Qt, QThread, pyqtSignal, pyqtSlot, QTimer, QUrl, QObject
+    from PyQt5.QtCore import (
+        Qt, QThread, pyqtSignal, pyqtSlot, QTimer, QUrl, QObject,
+        QMutex, QMutexLocker, QWaitCondition,
+    )
     from PyQt5.QtGui import QColor, QTextCursor, QIcon, QPalette, QDesktopServices, QKeySequence
 except ImportError:
     print("错误: 未安装PyQt5。请运行: pip install PyQt5")
@@ -103,6 +106,16 @@ from flow_eta import (
 )
 from burst_webp_dialog import open_burst_webp_dialog
 from video_stabilize_dialog import open_video_stabilize_dialog
+from dialog_paths import (
+    config_last_dir,
+    initial_file_name,
+    remember_selected_dir,
+    resolve_start_dir,
+)
+from common_species_list import (
+    default_common_species_path,
+    open_common_species_in_editor,
+)
 
 
 def _open_local_file(path: str) -> None:
@@ -521,22 +534,49 @@ def _run_species_crop_clean_identify(
     manual_province: Optional[str],
     manual_city: Optional[str],
 ) -> None:
-    """大图检鸟并切割 → 清洗每张切割图 → 再对留下的切割图认种归档。"""
+    """逐张大图：检鸟切割 → 只去模糊 → 认种归档（不做跨图去重）。"""
     staging_dir = os.path.join(output_root, "_crop_staging")
     if os.path.isdir(staging_dir):
         shutil.rmtree(staging_dir, ignore_errors=True)
     os.makedirs(staging_dir, exist_ok=True)
 
     n_src = len(image_files)
+    total_units = max(1, n_src * 3)
     worker.eta_checkpoint.emit({"kind": "species_begin", "n": n_src})
-    records: List[Dict[str, Any]] = []
+
+    # 此模式只做「鸟体模糊」过滤：切割图按鸟框切出、鸟必然在图，不做鸟检；
+    # 逐图流水线处理，不做跨大图去重（去重需要等全部切割图齐了才能算，
+    # 会堵住流水线）。
+    clean_opts = ImageCleanOptions(
+        remove_no_bird=False,
+        remove_blurry=bool(config.get("image_clean_remove_blurry", True)),
+        dedupe=False,
+        min_clarity=float(config.get("image_clean_min_clarity", 35)),
+        dup_similarity=float(config.get("image_clean_dup_similarity", 92)),
+        use_full_frame_for_clarity=True,
+    )
+
+    archive_counter = {"n": 0}
+    total_crops = 0
+    clean_totals = {
+        "total": 0,
+        "kept": 0,
+        "removed_no_bird": 0,
+        "removed_blurry": 0,
+        "removed_duplicate": 0,
+        "failed": 0,
+        "removed": 0,
+    }
 
     for idx, image_file in enumerate(image_files):
         if not worker.is_running:
             break
+        base = os.path.basename(image_file)
         worker.status_updated.emit(
-            f"切割鸟体: {os.path.basename(image_file)} ({idx + 1}/{n_src})"
+            f"切割鸟体: {base} ({idx + 1}/{n_src})"
         )
+
+        records: List[Dict[str, Any]] = []
         try:
             _vis, detection_results = detector.detect(
                 image_file,
@@ -548,7 +588,7 @@ def _run_species_crop_clean_identify(
             orig_img = detection_results.get("original_image")
             if orig_img is None:
                 orig_img = detector.load_image(image_file)
-            recs = save_instance_crops_to_staging(
+            records = save_instance_crops_to_staging(
                 orig_img,
                 birds,
                 staging_dir,
@@ -556,11 +596,103 @@ def _run_species_crop_clean_identify(
                 province=detection_results.get("province"),
                 city=detection_results.get("city"),
             )
-            records.extend(recs)
         except Exception as e:
-            worker.status_updated.emit(
-                f"⚠ 切割失败 {os.path.basename(image_file)}: {e}"
+            worker.status_updated.emit(f"⚠ 切割失败 {base}: {e}")
+        emit_phase_progress("species", idx * 3 + 1, total_units)
+
+        crop_paths = [
+            r["path"] for r in records if os.path.isfile(r.get("path") or "")
+        ]
+        if crop_paths:
+            clean_res = clean_image_list(
+                crop_paths,
+                clean_opts,
+                should_cancel=lambda: not worker.is_running,
+                skip_bird_detection=True,
             )
+            cd = clean_res.as_dict()
+            for key in clean_totals:
+                clean_totals[key] += int(cd.get(key, 0))
+            worker.status_updated.emit(
+                f"清洗切割图: {base} ({idx + 1}/{n_src}) "
+                f"保留 {cd.get('kept', 0)}/{cd.get('total', 0)}"
+            )
+        emit_phase_progress("species", idx * 3 + 2, total_units)
+
+        survivors = [r for r in records if os.path.isfile(r.get("path") or "")]
+        if crop_paths and not survivors:
+            worker.status_updated.emit(f"⚠ {base} 的切割图全部判为模糊，已跳过识别。")
+        n_id = len(survivors)
+        kept_for_union: List[Dict[str, Any]] = []
+
+        for j, rec in enumerate(survivors):
+            if not worker.is_running:
+                break
+            crop_path = rec["path"]
+            worker.status_updated.emit(
+                f"识别切割图: {os.path.basename(crop_path)} ({j + 1}/{n_id})"
+            )
+            try:
+                crop_bgr = imread_bgr(crop_path)
+                if crop_bgr is None:
+                    raise ValueError("无法读取切割图")
+                identified = detector.classify_bird_crop(
+                    crop_bgr,
+                    rec.get("province") or manual_province,
+                    rec.get("city") or manual_city,
+                    log_index=j + 1,
+                )
+                rec.update(identified)
+                saved = archive_identified_crop_file(
+                    crop_path,
+                    rec,
+                    output_root,
+                    rec.get("source_path") or "",
+                    province=rec.get("province"),
+                    city=rec.get("city"),
+                    counter=archive_counter,
+                    inst_i=int(rec.get("inst") or 1),
+                )
+                if saved:
+                    total_crops += 1
+                    kept_for_union.append(rec)
+            except Exception as e:
+                worker.status_updated.emit(
+                    f"⚠ 识别失败 {os.path.basename(crop_path)}: {e}"
+                )
+        emit_phase_progress("species", idx * 3 + 3, total_units)
+
+        # 同一张大图里识别出多只鸟时，额外输出一张合并切割图（与原逻辑一致）
+        for source, recs in group_crop_records_by_source(kept_for_union).items():
+            if len(recs) < 2:
+                continue
+            orig = None
+            if source and os.path.isfile(source):
+                try:
+                    orig = detector.load_image(source)
+                except Exception:
+                    orig = None
+            if orig is None:
+                continue
+            birds = [
+                {
+                    "bbox": r.get("bbox") or [0, 0, 1, 1],
+                    "species": r.get("species") or [],
+                    "classification": r.get("classification") or {},
+                }
+                for r in recs
+            ]
+            union = save_union_crop_for_birds(
+                orig,
+                birds,
+                output_root,
+                source,
+                min_species_accept_confidence=detector.min_species_accept_confidence,
+                counter=archive_counter,
+            )
+            if union:
+                total_crops += 1
+
         worker.eta_checkpoint.emit(
             {
                 "kind": "species_tick",
@@ -568,134 +700,14 @@ def _run_species_crop_clean_identify(
                 "total": max(1, n_src),
             }
         )
-        emit_phase_progress("species", idx + 1, max(1, n_src * 3))
 
-    crop_paths = [r["path"] for r in records if os.path.isfile(r.get("path") or "")]
-    worker.status_updated.emit(
-        f"大图切割完成：{len(crop_paths)} 张切割图，开始清洗…"
-    )
-
-    def _clean_prog(d: Dict) -> None:
-        if d.get("kind") == "tick":
-            emit_phase_progress(
-                "species",
-                n_src + int(d.get("done", 0)),
-                max(1, n_src * 3),
-            )
-
-    clean_opts = ImageCleanOptions(
-        remove_no_bird=bool(config.get("image_clean_remove_no_bird", True)),
-        remove_blurry=bool(config.get("image_clean_remove_blurry", True)),
-        dedupe=bool(config.get("image_clean_dedupe", True)),
-        min_clarity=float(config.get("image_clean_min_clarity", 35)),
-        dup_similarity=float(config.get("image_clean_dup_similarity", 92)),
-        use_full_frame_for_clarity=True,
-    )
-    clean_res = clean_image_list(
-        crop_paths,
-        clean_opts,
-        progress_callback=_clean_prog,
-        should_cancel=lambda: not worker.is_running,
-        skip_bird_detection=True,
-    )
-    cd = clean_res.as_dict()
-    results["image_clean_result"] = cd
-    worker.status_updated.emit(
-        "切割图清洗完成："
-        f"保留 {cd['kept']}/{cd['total']}，"
-        f"模糊 {cd['removed_blurry']}，"
-        f"重复 {cd['removed_duplicate']}"
-    )
-
-    records = [r for r in records if os.path.isfile(r.get("path") or "")]
-    if not records:
-        worker.status_updated.emit("⚠ 清洗后无切割图，已跳过物种识别。")
-        results["crop_result"] = {
-            "total_crops": 0,
-            "processing_time": time.time() - start_time,
-        }
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        return
-
-    n_id = len(records)
-    worker.eta_checkpoint.emit({"kind": "species_begin", "n": n_id})
-    archive_counter = {"n": 0}
-    total_crops = 0
-    kept_for_union: List[Dict[str, Any]] = []
-
-    for idx, rec in enumerate(records):
-        if not worker.is_running:
-            break
-        crop_path = rec["path"]
+    results["image_clean_result"] = clean_totals
+    if clean_totals["removed_blurry"]:
         worker.status_updated.emit(
-            f"识别切割图: {os.path.basename(crop_path)} ({idx + 1}/{n_id})"
+            "切割图模糊过滤完成："
+            f"保留 {clean_totals['kept']}/{clean_totals['total']}，"
+            f"模糊 {clean_totals['removed_blurry']}"
         )
-        try:
-            crop_bgr = imread_bgr(crop_path)
-            if crop_bgr is None:
-                raise ValueError("无法读取切割图")
-            identified = detector.classify_bird_crop(
-                crop_bgr,
-                rec.get("province") or manual_province,
-                rec.get("city") or manual_city,
-                log_index=idx + 1,
-            )
-            rec.update(identified)
-            saved = archive_identified_crop_file(
-                crop_path,
-                rec,
-                output_root,
-                rec.get("source_path") or "",
-                province=rec.get("province"),
-                city=rec.get("city"),
-                counter=archive_counter,
-                inst_i=int(rec.get("inst") or 1),
-            )
-            if saved:
-                total_crops += 1
-                kept_for_union.append(rec)
-        except Exception as e:
-            worker.status_updated.emit(
-                f"⚠ 识别失败 {os.path.basename(crop_path)}: {e}"
-            )
-        worker.eta_checkpoint.emit(
-            {
-                "kind": "species_tick",
-                "done": idx + 1,
-                "total": max(1, n_id),
-            }
-        )
-        emit_phase_progress("species", n_src * 2 + idx + 1, max(1, n_src * 3))
-
-    for source, recs in group_crop_records_by_source(kept_for_union).items():
-        if len(recs) < 2:
-            continue
-        orig = None
-        if source and os.path.isfile(source):
-            try:
-                orig = detector.load_image(source)
-            except Exception:
-                orig = None
-        if orig is None:
-            continue
-        birds = [
-            {
-                "bbox": r.get("bbox") or [0, 0, 1, 1],
-                "species": r.get("species") or [],
-                "classification": r.get("classification") or {},
-            }
-            for r in recs
-        ]
-        union = save_union_crop_for_birds(
-            orig,
-            birds,
-            output_root,
-            source,
-            min_species_accept_confidence=detector.min_species_accept_confidence,
-            counter=archive_counter,
-        )
-        if union:
-            total_crops += 1
 
     shutil.rmtree(staging_dir, ignore_errors=True)
     processing_time = time.time() - start_time
@@ -709,6 +721,22 @@ def _run_species_crop_clean_identify(
     }
 
 
+def _apply_processing_output_map(
+    image_files: List[str], output_map: Dict[str, str]
+) -> List[str]:
+    """用 DxO/Topaz 生成图替换对应 RAW，并剔除生成图自身。"""
+    if not output_map:
+        return list(image_files)
+    out_set = {str(Path(v).resolve()) for v in output_map.values() if v}
+    out: List[str] = []
+    for p in image_files:
+        rp = str(Path(p).resolve())
+        if rp in out_set:
+            continue
+        out.append(output_map.get(p, output_map.get(rp, p)))
+    return out
+
+
 class WorkerThread(QThread):
     """后台工作线程 - 处理图片分析"""
     
@@ -718,11 +746,40 @@ class WorkerThread(QThread):
     error_occurred = pyqtSignal(str)    # 错误信息
     finished = pyqtSignal(dict)         # 完成，返回结果统计
     eta_checkpoint = pyqtSignal(dict)   # 剩余时间模型：阶段起止、物种逐张进度
-    
+    dxo_decision_required = pyqtSignal(dict)  # DxO 失败后询问用户如何处理
+
     def __init__(self, config: Dict):
         super().__init__()
         self.config = config
         self.is_running = True
+        self._dxo_mutex = QMutex()
+        self._dxo_wait = QWaitCondition()
+        self._dxo_decision: Optional[str] = None
+
+    def _ask_dxo_decision(
+        self, reason: str, pending: int, total: int, raw_paths: List[str]
+    ) -> str:
+        """阻塞等待主线程弹窗返回：retry / topaz / jpeg / cancel。"""
+        self._dxo_decision = None
+        self.dxo_decision_required.emit(
+            {
+                "reason": reason,
+                "pending": int(pending),
+                "total": int(total),
+                "raw_paths": list(raw_paths),
+            }
+        )
+        with QMutexLocker(self._dxo_mutex):
+            while self._dxo_decision is None and self.is_running:
+                self._dxo_wait.wait(self._dxo_mutex, 200)
+        if not self.is_running:
+            return "cancel"
+        return self._dxo_decision or "cancel"
+
+    def set_dxo_decision(self, decision: str) -> None:
+        with QMutexLocker(self._dxo_mutex):
+            self._dxo_decision = str(decision or "cancel")
+            self._dxo_wait.wakeAll()
     
     def run(self):
         """执行主要处理流程"""
@@ -730,6 +787,12 @@ class WorkerThread(QThread):
             import os
             config = self.config
             _apply_gui_flow_policy(config)
+            try:
+                from image_io import set_force_embedded_jpeg
+
+                set_force_embedded_jpeg(False)
+            except Exception:
+                pass
             burst_on = config.get("enable_burst_detection", True)
             do_species = config.get("enable_species_detection", True)
             flow_flags = _flow_enabled_flags(config)
@@ -1019,38 +1082,43 @@ class WorkerThread(QThread):
                     results["gps_written"] = 0
 
             # 可选：识别前用 DxO PureRAW 对 Screened 中的 RAW 降噪（无人值守 batch）。
-            # DxO 是可选项：未安装 / 勾选未开 / 无 RAW / 处理失败时，
-            # 均静默回退，ARW 按原流程（rawpy 全尺寸 demosaic）识别，不弹错误。
+            # 注意：DxO 失败时不能静默回退到内置 JPEG（画质很差），必须让用户
+            # 选择：在 DxO 中处理完再继续 / 改用 Topaz 批量 / 使用内置 JPEG / 取消。
             dxo_outputs_map: Dict[str, str] = {}
+            topaz_outputs_map: Dict[str, str] = {}
             if dxo_on and os.path.isdir(screened_dir):
-                from dxo_pureraw import find_pureraw_exe
+                from dxo_pureraw import find_pureraw_exe, map_sources_to_outputs
+                from image_io import RAW_EXTENSIONS, set_force_embedded_jpeg
 
-                if find_pureraw_exe() is None:
+                raw_paths = [
+                    str(p)
+                    for p in Path(screened_dir).rglob("*")
+                    if p.is_file() and p.suffix.lower() in RAW_EXTENSIONS
+                ]
+                if not raw_paths:
                     self.status_updated.emit(
-                        "DxO PureRAW 未安装，跳过降噪；"
-                        "RAW 按原流程解码识别。"
+                        "DxO PureRAW：Screened_images 中没有 RAW 文件，跳过。"
                     )
                 else:
-                    current_step += 1
-                    self.status_updated.emit(
-                        f"[步骤 {current_step}/{total_steps}] "
-                        "DxO PureRAW 降噪 Screened RAW…"
+                    exe = find_pureraw_exe()
+                    failure_reason = (
+                        ""
+                        if exe is not None
+                        else "未检测到 DxO PureRAW（可能未安装，或程序路径未配置）"
                     )
-                    _emit_phase_progress("dxo", 0, 1)
-                    self.eta_checkpoint.emit(
-                        {"kind": "phase_begin", "phase": "dxo"}
-                    )
-                    try:
-                        from dxo_pureraw import run_pureraw_batch
-                        from image_io import RAW_EXTENSIONS
+                    if exe is not None:
+                        current_step += 1
+                        self.status_updated.emit(
+                            f"[步骤 {current_step}/{total_steps}] "
+                            "DxO PureRAW 降噪 Screened RAW…"
+                        )
+                        _emit_phase_progress("dxo", 0, 1)
+                        self.eta_checkpoint.emit(
+                            {"kind": "phase_begin", "phase": "dxo"}
+                        )
+                        try:
+                            from dxo_pureraw import run_pureraw_batch
 
-                        raw_paths = [
-                            str(p)
-                            for p in Path(screened_dir).rglob("*")
-                            if p.is_file()
-                            and p.suffix.lower() in RAW_EXTENSIONS
-                        ]
-                        if raw_paths:
                             dxo_stat = run_pureraw_batch(
                                 raw_paths,
                                 log_cb=self.status_updated.emit,
@@ -1061,23 +1129,111 @@ class WorkerThread(QThread):
                                 "fail": int(dxo_stat.get("fail", 0)),
                                 "total": int(dxo_stat.get("total", 0)),
                             }
+                            total_dxo = int(dxo_stat.get("total", len(raw_paths)))
+                            ok_dxo = int(dxo_stat.get("ok", 0))
                             self.status_updated.emit(
-                                f"✓ DxO PureRAW：成功 {dxo_stat.get('ok', 0)}"
-                                f"/{dxo_stat.get('total', 0)} 张"
+                                f"{'✓' if ok_dxo >= total_dxo else '⚠'} "
+                                f"DxO PureRAW：成功 {ok_dxo}/{total_dxo} 张"
                             )
-                        else:
-                            self.status_updated.emit(
-                                "DxO PureRAW：Screened_images 中没有 RAW 文件，跳过。"
+                            if total_dxo and ok_dxo < total_dxo:
+                                failure_reason = (
+                                    f"DxO 只成功处理 {ok_dxo}/{total_dxo} 张，"
+                                    "仍有 RAW 没有降噪输出"
+                                )
+                        except Exception as e:
+                            failure_reason = f"DxO 调用失败：{e}"
+                        finally:
+                            _emit_phase_progress("dxo", 1, 1)
+                            self.eta_checkpoint.emit(
+                                {"kind": "phase_done", "phase": "dxo"}
                             )
-                    except Exception as e:
-                        self.status_updated.emit(
-                            f"⚠ DxO PureRAW 失败（{e}），"
-                            "这些图改用原 RAW 流程识别。"
-                        )
-                    _emit_phase_progress("dxo", 1, 1)
-                    self.eta_checkpoint.emit(
-                        {"kind": "phase_done", "phase": "dxo"}
-                    )
+
+                    if failure_reason:
+                        while self.is_running:
+                            found = map_sources_to_outputs(raw_paths)
+                            missing = [
+                                p
+                                for p in raw_paths
+                                if p not in found
+                                and str(Path(p).resolve()) not in found
+                            ]
+                            if not missing:
+                                break
+                            decision = self._ask_dxo_decision(
+                                failure_reason, len(missing), len(raw_paths),
+                                raw_paths,
+                            )
+                            results["dxo_decision"] = decision
+                            if decision == "cancel":
+                                self.status_updated.emit(
+                                    "已取消：DxO 处理失败后选择不继续。"
+                                )
+                                results["cancelled"] = True
+                                self.finished.emit(results)
+                                return
+                            if decision == "retry":
+                                found = map_sources_to_outputs(raw_paths)
+                                still = [
+                                    p
+                                    for p in raw_paths
+                                    if p not in found
+                                    and str(Path(p).resolve()) not in found
+                                ]
+                                if not still:
+                                    self.status_updated.emit(
+                                        "✓ 已找到 DxO 输出，继续后续识别。"
+                                    )
+                                    break
+                                failure_reason = (
+                                    f"仍未检测到 {len(still)} 张 RAW 的 DxO 输出，"
+                                    "请确认已在 DxO 中完成导出"
+                                )
+                                continue
+                            if decision == "topaz":
+                                try:
+                                    from topaz_batch import run_topaz_batch
+
+                                    out_dir = (
+                                        Path(screened_dir).parent
+                                        / f"{Path(screened_dir).name}_topaz"
+                                    )
+                                    stat = run_topaz_batch(
+                                        raw_paths,
+                                        str(out_dir),
+                                        log_cb=self.status_updated.emit,
+                                        should_cancel=lambda: not self.is_running,
+                                    )
+                                    topaz_outputs_map = dict(
+                                        stat.get("outputs") or {}
+                                    )
+                                    results["topaz_batch"] = {
+                                        "ok": int(stat.get("ok", 0)),
+                                        "fail": int(stat.get("fail", 0)),
+                                        "total": int(stat.get("total", 0)),
+                                        "output_dir": str(out_dir),
+                                    }
+                                    if topaz_outputs_map:
+                                        self.status_updated.emit(
+                                            f"✓ Topaz 处理完成："
+                                            f"{len(topaz_outputs_map)}/"
+                                            f"{len(raw_paths)} 张"
+                                        )
+                                        break
+                                    failure_reason = (
+                                        "Topaz 未生成可用输出，请检查 Topaz "
+                                        "是否已登录并支持当前 RAW 机型"
+                                    )
+                                except Exception as te:
+                                    failure_reason = f"Topaz 处理失败：{te}"
+                                continue
+                            if decision == "jpeg":
+                                set_force_embedded_jpeg(True)
+                                results["dxo_fallback"] = "embedded_jpeg"
+                                self.status_updated.emit(
+                                    "已按选择使用内置 JPEG 继续处理"
+                                    "（画质会明显下降）。"
+                                )
+                                break
 
             # 下一步：物种识别与裁剪归档
             if do_species:
@@ -1183,6 +1339,14 @@ class WorkerThread(QThread):
                     # 一律优先用生成图、跳过 ARW（勾选只决定是否新跑批量）
                     if image_files:
                         try:
+                            if topaz_outputs_map:
+                                image_files = _apply_processing_output_map(
+                                    image_files, topaz_outputs_map
+                                )
+                                self.status_updated.emit(
+                                    f"来源选择：{len(topaz_outputs_map)} 张使用 "
+                                    "Topaz 生成图"
+                                )
                             from dxo_pureraw import map_and_filter
 
                             image_files, dxo_outputs_map = map_and_filter(
@@ -1217,8 +1381,8 @@ class WorkerThread(QThread):
                         }
                     elif config.get("enable_image_clean_before_species", False):
                         self.status_updated.emit(
-                            f"先切割大图中的鸟体（{len(image_files)} 张），"
-                            "再清洗切割图，然后识别鸟种…"
+                            f"逐张切割大图（{len(image_files)} 张）："
+                            "切割 → 只去模糊 → 识别鸟种…"
                         )
                         _run_species_crop_clean_identify(
                             self,
@@ -1413,6 +1577,12 @@ class WorkerThread(QThread):
                         adaptive_rotate=bool(
                             config.get("track_map_adaptive_rotate", False)
                         ),
+                        common_species_file=str(
+                            config.get("track_map_common_species_file", "") or ""
+                        ),
+                        hide_common_species=bool(
+                            config.get("track_map_hide_common_species", True)
+                        ),
                         preview_only=False,
                     )
                     for k, p in written.items():
@@ -1533,10 +1703,19 @@ class WorkerThread(QThread):
             
         except Exception as e:
             self.error_occurred.emit(f"发生异常: {str(e)}\n{traceback.format_exc()}")
+        finally:
+            try:
+                from image_io import set_force_embedded_jpeg
+
+                set_force_embedded_jpeg(False)
+            except Exception:
+                pass
     
     def stop(self):
         """停止处理"""
         self.is_running = False
+        with QMutexLocker(self._dxo_mutex):
+            self._dxo_wait.wakeAll()
 
 
 class WatermarkBatchThread(QThread):
@@ -1689,6 +1868,7 @@ class SpeciesBatchThread(QThread):
     failed = pyqtSignal(str)
     status_updated = pyqtSignal(str)
     eta_checkpoint = pyqtSignal(object)
+    dxo_decision_required = pyqtSignal(dict)
 
     def __init__(
         self,
@@ -1704,9 +1884,38 @@ class SpeciesBatchThread(QThread):
         self.is_running = True
         self._t_start = 0.0
         self._last_pct = -1
+        self._dxo_mutex = QMutex()
+        self._dxo_wait = QWaitCondition()
+        self._dxo_decision: Optional[str] = None
+
+    def _ask_dxo_decision(
+        self, reason: str, pending: int, total: int, raw_paths: List[str]
+    ) -> str:
+        self._dxo_decision = None
+        self.dxo_decision_required.emit(
+            {
+                "reason": reason,
+                "pending": int(pending),
+                "total": int(total),
+                "raw_paths": list(raw_paths),
+            }
+        )
+        with QMutexLocker(self._dxo_mutex):
+            while self._dxo_decision is None and self.is_running:
+                self._dxo_wait.wait(self._dxo_mutex, 200)
+        if not self.is_running:
+            return "cancel"
+        return self._dxo_decision or "cancel"
+
+    def set_dxo_decision(self, decision: str) -> None:
+        with QMutexLocker(self._dxo_mutex):
+            self._dxo_decision = str(decision or "cancel")
+            self._dxo_wait.wakeAll()
 
     def stop(self) -> None:
         self.is_running = False
+        with QMutexLocker(self._dxo_mutex):
+            self._dxo_wait.wakeAll()
 
     def run(self) -> None:
         import time as _t
@@ -1714,6 +1923,12 @@ class SpeciesBatchThread(QThread):
         self.is_running = True
         self._t_start = _t.time()
         config = self._config
+        try:
+            from image_io import set_force_embedded_jpeg
+
+            set_force_embedded_jpeg(False)
+        except Exception:
+            pass
         source_folder = self._source_folder
         output_root = self._output_folder
 
@@ -1787,43 +2002,147 @@ class SpeciesBatchThread(QThread):
             results: Dict[str, Any] = {}
             start_time = _t.time()
 
-            # 可选：识别前用 DxO PureRAW 降噪 RAW（与主流程一致；缺装/失败静默回退）
+            # 可选：识别前用 DxO PureRAW 降噪 RAW。失败时必须让用户选择：
+            # 在 DxO 中处理完再继续 / 改用 Topaz / 内置 JPEG / 取消。
+            topaz_outputs_map: Dict[str, str] = {}
             if config.get("enable_dxo_pureraw"):
-                from dxo_pureraw import find_pureraw_exe
-                from image_io import is_raw_path
+                from dxo_pureraw import (
+                    find_pureraw_exe,
+                    map_sources_to_outputs,
+                )
+                from image_io import is_raw_path, set_force_embedded_jpeg
 
                 raw_paths = [p for p in image_files if is_raw_path(p)]
-                if find_pureraw_exe() is None:
-                    _log("DxO PureRAW 未安装，跳过降噪；RAW 按原流程解码识别。")
-                elif not raw_paths:
+                if not raw_paths:
                     _log("DxO PureRAW：输入目录中没有 RAW 文件，跳过。")
                 else:
-                    _log(
-                        f"DxO PureRAW：降噪 {len(raw_paths)} 张 RAW"
-                        "（按上次预设，处理期间界面可继续）…"
+                    exe = find_pureraw_exe()
+                    failure_reason = (
+                        ""
+                        if exe is not None
+                        else "未检测到 DxO PureRAW（可能未安装，或程序路径未配置）"
                     )
-                    try:
-                        from dxo_pureraw import run_pureraw_batch
-
-                        dxo_stat = run_pureraw_batch(
-                            raw_paths,
-                            log_cb=_log,
-                            should_cancel=lambda: not self.is_running,
-                        )
-                        results["dxo_pureraw"] = {
-                            "ok": int(dxo_stat.get("ok", 0)),
-                            "fail": int(dxo_stat.get("fail", 0)),
-                            "total": int(dxo_stat.get("total", 0)),
-                        }
+                    if exe is not None:
                         _log(
-                            f"✓ DxO PureRAW：成功 {dxo_stat.get('ok', 0)}"
-                            f"/{dxo_stat.get('total', 0)} 张"
+                            f"DxO PureRAW：降噪 {len(raw_paths)} 张 RAW"
+                            "（按上次预设，处理期间界面可继续）…"
                         )
-                    except Exception as e:
-                        _log(f"⚠ DxO PureRAW 失败（{e}），改用原 RAW 流程识别。")
+                        try:
+                            from dxo_pureraw import run_pureraw_batch
+
+                            dxo_stat = run_pureraw_batch(
+                                raw_paths,
+                                log_cb=_log,
+                                should_cancel=lambda: not self.is_running,
+                            )
+                            results["dxo_pureraw"] = {
+                                "ok": int(dxo_stat.get("ok", 0)),
+                                "fail": int(dxo_stat.get("fail", 0)),
+                                "total": int(dxo_stat.get("total", 0)),
+                            }
+                            total_dxo = int(
+                                dxo_stat.get("total", len(raw_paths))
+                            )
+                            ok_dxo = int(dxo_stat.get("ok", 0))
+                            _log(
+                                f"{'✓' if ok_dxo >= total_dxo else '⚠'} "
+                                f"DxO PureRAW：成功 {ok_dxo}/{total_dxo} 张"
+                            )
+                            if total_dxo and ok_dxo < total_dxo:
+                                failure_reason = (
+                                    f"DxO 只成功处理 {ok_dxo}/{total_dxo} 张，"
+                                    "仍有 RAW 没有降噪输出"
+                                )
+                        except Exception as e:
+                            failure_reason = f"DxO 调用失败：{e}"
+
+                    if failure_reason:
+                        while self.is_running:
+                            found = map_sources_to_outputs(raw_paths)
+                            missing = [
+                                p
+                                for p in raw_paths
+                                if p not in found
+                                and str(Path(p).resolve()) not in found
+                            ]
+                            if not missing:
+                                break
+                            decision = self._ask_dxo_decision(
+                                failure_reason, len(missing), len(raw_paths),
+                                raw_paths,
+                            )
+                            results["dxo_decision"] = decision
+                            if decision == "cancel":
+                                _log("已取消：DxO 处理失败后选择不继续。")
+                                results["cancelled"] = True
+                                self.finished_ok.emit(results)
+                                return
+                            if decision == "retry":
+                                found = map_sources_to_outputs(raw_paths)
+                                still = [
+                                    p
+                                    for p in raw_paths
+                                    if p not in found
+                                    and str(Path(p).resolve()) not in found
+                                ]
+                                if not still:
+                                    _log("✓ 已找到 DxO 输出，继续后续识别。")
+                                    break
+                                failure_reason = (
+                                    f"仍未检测到 {len(still)} 张 RAW 的 DxO "
+                                    "输出，请确认已在 DxO 中完成导出"
+                                )
+                                continue
+                            if decision == "topaz":
+                                try:
+                                    from topaz_batch import run_topaz_batch
+
+                                    out_dir = (
+                                        Path(output_root).parent
+                                        / f"{Path(output_root).name}_topaz"
+                                    )
+                                    stat = run_topaz_batch(
+                                        raw_paths,
+                                        str(out_dir),
+                                        log_cb=_log,
+                                        should_cancel=lambda: not self.is_running,
+                                    )
+                                    topaz_outputs_map = dict(
+                                        stat.get("outputs") or {}
+                                    )
+                                    if topaz_outputs_map:
+                                        _log(
+                                            f"✓ Topaz 处理完成："
+                                            f"{len(topaz_outputs_map)}/"
+                                            f"{len(raw_paths)} 张"
+                                        )
+                                        break
+                                    failure_reason = (
+                                        "Topaz 未生成可用输出，请检查 Topaz "
+                                        "是否已登录并支持当前 RAW 机型"
+                                    )
+                                except Exception as te:
+                                    failure_reason = f"Topaz 处理失败：{te}"
+                                continue
+                            if decision == "jpeg":
+                                set_force_embedded_jpeg(True)
+                                results["dxo_fallback"] = "embedded_jpeg"
+                                _log(
+                                    "已按选择使用内置 JPEG 继续处理"
+                                    "（画质会明显下降）。"
+                                )
+                                break
+
             # 无论是否勾选 DxO：目录里同时存在 ARW 与其 DxO 生成图时，
             # 一律优先用生成图、跳过 ARW（勾选只决定是否新跑 PureRAW 批量）
             try:
+                if topaz_outputs_map:
+                    image_files = _apply_processing_output_map(
+                        image_files, topaz_outputs_map
+                    )
+                    _log(
+                        f"来源选择：{len(topaz_outputs_map)} 张使用 Topaz 生成图"
+                    )
                 from dxo_pureraw import map_and_filter
 
                 image_files, dxo_map = map_and_filter(image_files)
@@ -1908,6 +2227,13 @@ class SpeciesBatchThread(QThread):
             self.finished_ok.emit(results)
         except Exception as e:
             self.failed.emit(str(e))
+        finally:
+            try:
+                from image_io import set_force_embedded_jpeg
+
+                set_force_embedded_jpeg(False)
+            except Exception:
+                pass
 
 
 class ImageCleanThread(QThread):
@@ -2603,6 +2929,7 @@ class BirdDetectionGUI(QMainWindow):
             'track_map_basemap_style': 'normal',
             'track_map_show_key_places': False,
             'track_map_key_places': '',
+            'track_map_hide_common_species': True,
             'gps_write_mode': 'fixed',
             'gpx_match_exif_tz': DEFAULT_EXIF_TZ,
             'gpx_match_gpx_tz': DEFAULT_GPX_TZ,
@@ -3308,8 +3635,9 @@ class BirdDetectionGUI(QMainWindow):
             bool(self.config.get("enable_image_clean_before_species", False))
         )
         self.image_clean_before_species_checkbox.setToolTip(
-            "勾选后，主流程与「单独裁切并识别」都会先切出每只鸟，"
-            "再对切割图清洗（去掉失焦、无鸟、重复的个体），最后才识别鸟种。\n"
+            "勾选后，主流程与「单独裁切并识别」按逐张大图的流水线处理：\n"
+            "切出每只鸟 → 只去除鸟体模糊的切割图 → 立即识别鸟种并归档。\n"
+            "此模式不做跨大图去重（去重需等全部切割完成，会阻塞流水线）；"
             "不会删除 Screened_images 里的大图。"
         )
         species_layout.addRow("", self.image_clean_before_species_checkbox)
@@ -3354,7 +3682,8 @@ class BirdDetectionGUI(QMainWindow):
             bool(self.config.get("image_clean_dedupe", True))
         )
         self.image_clean_dedupe_checkbox.setToolTip(
-            "同一文件夹内按感知哈希去重，保留更清晰的一张。"
+            "同一文件夹内按感知哈希去重，保留更清晰的一张。\n"
+            "仅用于独立目录清洗；「切割后、识别前清洗」为逐图流水线，不做去重。"
         )
         species_layout.addRow("", self.image_clean_dedupe_checkbox)
 
@@ -3787,6 +4116,28 @@ class BirdDetectionGUI(QMainWindow):
         track_hint.setWordWrap(True)
         track_hint.setStyleSheet("color: #525252; font-size: 12px;")
         track_layout.addRow(track_hint)
+
+        # 常见种清单放在卡片最上方，展开「轨迹图」即可看到（避免长表单底部被忽略）。
+        common_row = QHBoxLayout()
+        self.track_map_hide_common_checkbox = QCheckBox("不显示常见种鸟图")
+        self.track_map_hide_common_checkbox.setToolTip(
+            "勾选：清单内鸟种不显示地图/海拔鸟图，但仍计入种数；\n"
+            "取消勾选：清单内鸟种照常显示鸟图（清单保留，方便下次再开）。"
+        )
+        self.track_map_hide_common_checkbox.setChecked(
+            bool(self.config.get("track_map_hide_common_species", True))
+        )
+        common_row.addWidget(self.track_map_hide_common_checkbox)
+        self.track_map_common_species_btn = QPushButton("编辑常见种清单…")
+        self.track_map_common_species_btn.setToolTip(
+            "编辑清单内容；每行一个中文名，保存后重新生成轨迹图生效。"
+        )
+        self.track_map_common_species_btn.clicked.connect(
+            self._open_track_map_common_species
+        )
+        common_row.addWidget(self.track_map_common_species_btn)
+        common_row.addStretch(1)
+        track_layout.addRow("常见种:", common_row)
 
         self.track_map_use_gpx_checkbox = QCheckBox("使用 GPX 轨迹（未选则仅用照片 EXIF GPS）")
         self.track_map_use_gpx_checkbox.setChecked(
@@ -4378,12 +4729,51 @@ class BirdDetectionGUI(QMainWindow):
                     "未解析到路径：请设置输出根目录与图片文件夹，或手动浏览指定鸟图目录。"
                 )
 
+    def _open_track_map_common_species(self) -> None:
+        try:
+            path = open_common_species_in_editor(
+                self.config.get("track_map_common_species_file", "")
+                or default_common_species_path()
+            )
+            self.config["track_map_common_species_file"] = str(path)
+            self._sync_config_from_ui()
+            self._save_config()
+            self.add_log(f"已打开常见种清单：{path}\n修改保存后重新生成轨迹图即可生效。")
+        except Exception as e:
+            QMessageBox.warning(self, "无法打开清单", f"{e}")
+
+    def _dialog_start_dir(self, key: str, *business_paths: Any, kind: str = "photo") -> str:
+        """文件对话框起始目录：该入口上次位置 → 当前业务路径 → 常见目录。"""
+        return resolve_start_dir(
+            config_last_dir(self.config, key), *business_paths, kind=kind
+        )
+
+    def _remember_dialog_selection(self, key: str, selected_path: Any) -> str:
+        directory = remember_selected_dir(self.config, key, selected_path)
+        if directory:
+            try:
+                # 先同步当前界面，避免只写最近目录时把其他未保存选项回退成旧值。
+                self._sync_config_from_ui()
+                self._save_config()
+            except Exception as e:
+                print(f"保存文件对话框目录失败: {e}")
+        return directory
+
     def _select_track_map_photo_folder_override(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择鸟图目录")
+        start = self._dialog_start_dir(
+            "track_map_photo",
+            self.track_map_folder_override_input.text().strip(),
+            self._track_map_photo_folder(),
+            self._gui_paths_snapshot().get("crop_output_folder", ""),
+            self.image_folder_input.text().strip(),
+            kind="photo",
+        )
+        folder = QFileDialog.getExistingDirectory(self, "选择鸟图目录", start)
         if not folder:
             return
         self.track_map_folder_override_input.setText(folder)
         self.config["track_map_photo_folder_override"] = folder
+        self._remember_dialog_selection("track_map_photo", folder)
         self._refresh_track_map_path_ui()
 
     def _effective_classification_folder(self) -> str:
@@ -4412,7 +4802,30 @@ class BirdDetectionGUI(QMainWindow):
             self.record_export_class_input.setPlaceholderText(crop)
 
     def _select_folder_into(self, field_name: str) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择文件夹")
+        if field_name == "record_export_classification_folder":
+            key = "record_export_classification"
+            current = self.record_export_class_input.text().strip()
+            business = (
+                current,
+                self._effective_classification_folder(),
+                self._gui_paths_snapshot().get("crop_output_folder", ""),
+                self.image_folder_input.text().strip(),
+            )
+            kind = "photo"
+            title = "选择分类归档目录"
+        else:
+            key = "record_export_output"
+            current = self.record_export_out_input.text().strip()
+            business = (
+                current,
+                self._default_record_export_output_dir(),
+                self._gui_paths_snapshot().get("reports_output_folder", ""),
+                self.output_root_input.text().strip(),
+            )
+            kind = "output"
+            title = "选择记录导出目录"
+        start = self._dialog_start_dir(key, *business, kind=kind)
+        folder = QFileDialog.getExistingDirectory(self, title, start)
         if not folder:
             return
         if field_name == "record_export_classification_folder":
@@ -4421,6 +4834,7 @@ class BirdDetectionGUI(QMainWindow):
         elif field_name == "record_export_output_folder":
             self.record_export_out_input.setText(folder)
             self.config["record_export_output_folder"] = folder
+        self._remember_dialog_selection(key, folder)
 
     def _run_record_export(self) -> None:
         classification_root = self._effective_classification_folder()
@@ -4483,7 +4897,13 @@ class BirdDetectionGUI(QMainWindow):
         self.config["gpx_file_path"] = paths[0] if paths else ""
 
     def _add_gpx_files(self) -> None:
-        start = self.gpx_list.item(0).text() if self.gpx_list.count() else ""
+        start = self._dialog_start_dir(
+            "gpx_open",
+            self.gpx_list.item(0).text() if self.gpx_list.count() else "",
+            self.config.get("gpx_file_path", ""),
+            self.image_folder_input.text().strip(),
+            kind="gpx",
+        )
         paths, _ = QFileDialog.getOpenFileNames(
             self,
             "选择 GPX 轨迹文件（可多选）",
@@ -4492,6 +4912,7 @@ class BirdDetectionGUI(QMainWindow):
         )
         if not paths:
             return
+        self._remember_dialog_selection("gpx_open", paths[0])
         existing = {
             self.gpx_list.item(i).text()
             for i in range(self.gpx_list.count())
@@ -4500,6 +4921,10 @@ class BirdDetectionGUI(QMainWindow):
             if p not in existing:
                 self.gpx_list.addItem(p)
         self._sync_gpx_paths_to_config()
+        try:
+            self._save_config()
+        except Exception as e:
+            print(f"保存 GPX 路径失败: {e}")
 
     def _remove_selected_gpx(self) -> None:
         for item in self.gpx_list.selectedItems():
@@ -4510,26 +4935,45 @@ class BirdDetectionGUI(QMainWindow):
     def _merge_gpx_files_dialog(self) -> None:
         paths = self._gpx_paths_from_ui()
         if len(paths) < 2:
+            start = self._dialog_start_dir(
+                "gpx_merge_open",
+                self.config.get("gpx_file_path", ""),
+                self.image_folder_input.text().strip(),
+                kind="gpx",
+            )
             paths, _ = QFileDialog.getOpenFileNames(
                 self,
                 "选择要合并的 GPX 文件",
-                "",
+                start,
                 "GPX files (*.gpx);;All files (*)",
             )
+            if paths:
+                self._remember_dialog_selection("gpx_merge_open", paths[0])
         if len(paths) < 2:
             QMessageBox.information(
                 self, "提示", "请至少选择两个 GPX 文件进行合并。"
             )
             return
+        out_start = self._dialog_start_dir(
+            "gpx_merge_save",
+            paths[0] if paths else "",
+            self.config.get("gpx_file_path", ""),
+            kind="output",
+        )
         out_path, _ = QFileDialog.getSaveFileName(
-            self, "保存合并后的 GPX", "merged_track.gpx", "GPX files (*.gpx)"
+            self,
+            "保存合并后的 GPX",
+            initial_file_name(out_start, "merged_track.gpx"),
+            "GPX files (*.gpx)",
         )
         if not out_path:
             return
+        self._remember_dialog_selection("gpx_merge_save", out_path)
         try:
             merged = merge_gpx_files(paths, out_path)
             self._set_gpx_paths_to_ui([merged])
             self._sync_gpx_paths_to_config()
+            self._save_config()
             QMessageBox.information(self, "合并完成", f"已保存:\n{merged}")
         except Exception as e:
             QMessageBox.critical(self, "合并失败", str(e))
@@ -4965,6 +5409,10 @@ class BirdDetectionGUI(QMainWindow):
             show_key_places=self.track_map_show_places_checkbox.isChecked(),
             key_places_text=self.track_map_key_places_input.text().strip(),
             adaptive_rotate=self.track_map_adaptive_rotate_checkbox.isChecked(),
+            common_species_file=str(
+                self.config.get("track_map_common_species_file", "") or ""
+            ),
+            hide_common_species=self.track_map_hide_common_checkbox.isChecked(),
         )
 
         label = "预览" if preview else "保存"
@@ -5456,11 +5904,76 @@ class BirdDetectionGUI(QMainWindow):
             self.derived_paths_label.setVisible(False)
     
     def _select_folder(self, field_name: str):
-        """选择文件夹"""
-        folder = QFileDialog.getExistingDirectory(
-            self, f"选择{field_name}文件夹"
-        )
+        """选择文件夹；记住每个业务入口上次成功打开的位置。"""
+        field_config = {
+            "image_folder": (
+                "image_folder", "image_folder",
+                (self.config.get("image_folder", ""),
+                 self.config.get("output_root_folder", "")),
+                "photo", "选择图片文件夹",
+            ),
+            "output_root_folder": (
+                "output_root", "output_root_folder",
+                (self.config.get("output_root_folder", ""),
+                 self.config.get("output_folder", ""),
+                 self.config.get("crop_output_folder", "")),
+                "output", "选择输出根目录",
+            ),
+            "output_folder": (
+                "output_screened", "output_folder",
+                (self.output_folder_input.text().strip(),
+                 self.config.get("output_root_folder", ""),
+                 self.config.get("image_folder", "")),
+                "output", "选择筛选图输出文件夹",
+            ),
+            "crop_output_folder": (
+                "output_classification", "crop_output_folder",
+                (self.crop_folder_input.text().strip(),
+                 self.config.get("output_root_folder", ""),
+                 self.config.get("species_input_folder", ""),
+                 self.config.get("image_folder", "")),
+                "output", "选择物种归档文件夹",
+            ),
+            "watermark_input_folder": (
+                "watermark_input", "watermark_input_folder",
+                (self.wm_input_folder_input.text().strip(),
+                 self.crop_folder_input.text().strip(),
+                 self.config.get("species_input_folder", ""),
+                 self.image_folder_input.text().strip()),
+                "photo", "选择水印图片文件夹",
+            ),
+            "watermark_output_folder": (
+                "watermark_output", "watermark_output_folder",
+                (self.wm_output_folder_input.text().strip(),
+                 self.config.get("output_root_folder", ""),
+                 self.output_folder_input.text().strip()),
+                "output", "选择水印输出文件夹",
+            ),
+            "image_clean_folder": (
+                "image_clean", "image_clean_folder",
+                (self.image_clean_folder_input.text().strip(),
+                 self.crop_folder_input.text().strip(),
+                 self.config.get("species_input_folder", ""),
+                 self.image_folder_input.text().strip()),
+                "photo", "选择待清洗的切割图文件夹",
+            ),
+            "species_input_folder": (
+                "species_input", "species_input_folder",
+                (self.species_input_folder_input.text().strip(),
+                 self.image_folder_input.text().strip(),
+                 self.crop_folder_input.text().strip()),
+                "photo", "选择待识别图片文件夹",
+            ),
+        }
+        meta = field_config.get(field_name)
+        if meta:
+            key, _config_field, business, kind, title = meta
+        else:
+            key, business, kind, title = field_name, (), "photo", f"选择{field_name}文件夹"
+        start = self._dialog_start_dir(key, *business, kind=kind)
+        folder = QFileDialog.getExistingDirectory(self, title, start)
         if folder:
+            self._remember_dialog_selection(key, folder)
             if field_name == 'image_folder':
                 self.config['image_folder'] = folder
                 self.image_folder_input.setText(folder)
@@ -5498,13 +6011,20 @@ class BirdDetectionGUI(QMainWindow):
 
     def _select_wm_logo_file(self):
         """选择水印签名logo文件"""
+        start = self._dialog_start_dir(
+            "watermark_logo",
+            self.wm_logo_input.text().strip(),
+            self.config.get("wm_full_collage_bg", ""),
+            kind="photo",
+        )
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "选择签名 Logo",
-            "",
+            start,
             file_filter_all_images(),
         )
         if file_path:
+            self._remember_dialog_selection("watermark_logo", file_path)
             self.wm_logo_input.setText(file_path)
             try:
                 self._sync_config_from_ui()
@@ -5759,6 +6279,7 @@ class BirdDetectionGUI(QMainWindow):
 
         th = SpeciesBatchThread(source_folder, output_folder, self.config, self)
         self._species_batch_thread = th
+        th.dxo_decision_required.connect(self._on_dxo_decision_required)
 
         def _on_prog(pct: int, elapsed: int, remaining: int, done: int) -> None:
             self.progress_bar.setValue(pct)
@@ -5936,7 +6457,9 @@ class BirdDetectionGUI(QMainWindow):
         bg_btn = QPushButton("浏览...")
 
         def _pick_bg() -> None:
-            start = bg_edit.text().strip() or source_folder
+            start = self._dialog_start_dir(
+                "collage_background", bg_edit.text().strip(), source_folder, kind="photo"
+            )
             path, _ = QFileDialog.getOpenFileName(
                 dlg,
                 "选择标题栏底图",
@@ -5944,6 +6467,7 @@ class BirdDetectionGUI(QMainWindow):
                 "图片 (*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff)",
             )
             if path:
+                self._remember_dialog_selection("collage_background", path)
                 bg_edit.setText(path)
 
         bg_btn.clicked.connect(_pick_bg)
@@ -6126,14 +6650,18 @@ class BirdDetectionGUI(QMainWindow):
         imgs = collect_images_recursive(source_folder)
         paths_all: List[str] = list(imgs)
         if not paths_all:
+            start = self._dialog_start_dir(
+                "watermark_preview", source_folder, kind="photo"
+            )
             fp, _ = QFileDialog.getOpenFileName(
                 self,
                 "选择一张用于预览的图片",
-                source_folder,
+                start,
                 file_filter_all_images(),
             )
             if not fp:
                 return
+            self._remember_dialog_selection("watermark_preview", fp)
             paths_all = [fp]
 
         nav_state: Dict[str, Any] = {"paths": paths_all, "idx": 0}
@@ -6595,6 +7123,64 @@ class BirdDetectionGUI(QMainWindow):
             return None
         return float(est.remaining_sec())
 
+    def _on_dxo_decision_required(self, info: Dict[str, Any]) -> None:
+        """DxO 调用失败时弹窗，等待用户选择后续处理方式。"""
+        worker = self.sender()
+        if worker is None or not hasattr(worker, "set_dxo_decision"):
+            worker = getattr(self, "_species_batch_thread", None)
+        if worker is None or not hasattr(worker, "set_dxo_decision"):
+            worker = getattr(self, "worker_thread", None)
+        if worker is None or not hasattr(worker, "set_dxo_decision"):
+            return
+        if not bool(getattr(worker, "is_running", False)):
+            worker.set_dxo_decision("cancel")
+            return
+
+        reason = str(info.get("reason") or "未知原因")
+        pending = int(info.get("pending", 0))
+        total = int(info.get("total", 0))
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("DxO PureRAW 调用失败")
+        box.setText(
+            "DxO PureRAW 没有完成这批 RAW 的降噪，"
+            "程序已暂停，等待你决定后续处理方式。\n\n"
+            f"原因：{reason}\n"
+            f"缺少 DxO 输出的 RAW：{pending}/{total} 张"
+        )
+        box.setInformativeText(
+            "建议：先在 DxO PureRAW 窗口中把这批 RAW 处理并导出，"
+            "再回来选择第 1 项继续，识别效果最好。\n"
+            "Topaz 批量处理可作为替代；内置 JPEG 画质明显较差，"
+            "仅在不得已时使用。"
+        )
+        retry_btn = box.addButton(
+            "1. 已在 DxO 中处理完成，继续", QMessageBox.AcceptRole
+        )
+        topaz_btn = box.addButton(
+            "2. 改用 Topaz 批量处理", QMessageBox.ActionRole
+        )
+        jpeg_btn = box.addButton(
+            "3. 使用内置 JPEG（画质较差）", QMessageBox.DestructiveRole
+        )
+        cancel_btn = box.addButton(
+            "4. 取消本次处理", QMessageBox.RejectRole
+        )
+        box.setDefaultButton(retry_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is cancel_btn:
+            decision = "cancel"
+        elif clicked is topaz_btn:
+            decision = "topaz"
+        elif clicked is jpeg_btn:
+            decision = "jpeg"
+        elif clicked is retry_btn:
+            decision = "retry"
+        else:
+            decision = "cancel"
+        worker.set_dxo_decision(decision)
+
     def _on_eta_checkpoint(self, d: Dict[str, Any]) -> None:
         kind = d.get("kind")
         est = getattr(self, "_flow_eta", None)
@@ -6878,6 +7464,9 @@ class BirdDetectionGUI(QMainWindow):
         self.worker_thread.error_occurred.connect(self.handle_error)
         self.worker_thread.finished.connect(self.processing_finished)
         self.worker_thread.eta_checkpoint.connect(self._on_eta_checkpoint)
+        self.worker_thread.dxo_decision_required.connect(
+            self._on_dxo_decision_required
+        )
         
         # 更新UI状态
         self.start_btn.setEnabled(False)
@@ -7253,6 +7842,9 @@ class BirdDetectionGUI(QMainWindow):
         self.config["track_map_key_places"] = (
             self.track_map_key_places_input.text().strip()
         )
+        self.config["track_map_hide_common_species"] = (
+            self.track_map_hide_common_checkbox.isChecked()
+        )
         self.config["gpx_match_exif_tz"] = self._gpx_match_exif_tz()
         self.config["gpx_match_gpx_tz"] = self._gpx_match_gpx_tz()
         self.config["gps_write_mode"] = (
@@ -7572,6 +8164,10 @@ class BirdDetectionGUI(QMainWindow):
         self.track_map_adaptive_rotate_checkbox.setChecked(
             bool(self.config.get("track_map_adaptive_rotate", False))
         )
+        if hasattr(self, "track_map_hide_common_checkbox"):
+            self.track_map_hide_common_checkbox.setChecked(
+                bool(self.config.get("track_map_hide_common_species", True))
+            )
         try:
             from gpx_track.amap_basemap import normalize_basemap_style as _norm_bm
             _bm = _norm_bm(self.config.get("track_map_basemap_style", "normal"))

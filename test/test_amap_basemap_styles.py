@@ -47,6 +47,7 @@ def test_dark_and_satellite_flags():
     assert is_dark_basemap_style("darkblue")
     assert is_dark_basemap_style("satellite")
     assert is_dark_basemap_style("satellite_roads")
+    assert is_dark_basemap_style("whitesmoke")
     assert not is_dark_basemap_style("normal")
     assert not is_dark_basemap_style("fresh")
     assert is_satellite_basemap_style("satellite_roads")
@@ -64,6 +65,28 @@ def test_theme_look_changes_pixels():
         np.asarray(_apply_vector_theme_look(base, "normal")),
         np.asarray(base),
     )
+
+
+def test_whitesmoke_dark_green_with_water_contrast():
+    """“远山黛”整体为深绿→绿，陆地/植被/水体三档可区分。"""
+    green = Image.new("RGBA", (8, 8), (200, 228, 157, 255))
+    r, g, b = _apply_vector_theme_look(green, "whitesmoke").convert("RGB").getpixel((4, 4))
+    assert g > r + 20 and g > b + 15, (r, g, b)
+    assert g < 105, (r, g, b)
+
+    beige = Image.new("RGBA", (8, 8), (239, 227, 207, 255))
+    r2, g2, b2 = (
+        _apply_vector_theme_look(beige, "whitesmoke").convert("RGB").getpixel((4, 4))
+    )
+    assert g2 > r2 + 15, (r2, g2, b2)
+    assert max(r2, g2, b2) < 150, (r2, g2, b2)
+
+    water = Image.new("RGBA", (8, 8), (163, 204, 255, 255))
+    r3, g3, b3 = (
+        _apply_vector_theme_look(water, "whitesmoke").convert("RGB").getpixel((4, 4))
+    )
+    assert b3 > g3 + 15 and b3 > r3 + 50, (r3, g3, b3)
+    assert max(r3, g3, b3) < 160, (r3, g3, b3)
 
 
 def test_compose_road_overlay():

@@ -38,6 +38,8 @@ RUNTIME_README = """# birdy_runtime
 由 `../sync_runtime.py` 从 Birdy 主项目 `src/` 同步：
 
 - `gpx_track/` — 轨迹图生成（工具固定使用经纬度网格底图，无高德）
+- `dialog_paths.py` — 文件对话框起始目录与常见照片目录回退
+- `common_species_list.py` — 可编辑常见种清单（隐藏鸟图但保留种数）
 - `record_submit/exif_read.py` — 照片 EXIF 读取
 
 ## 何时重新 sync
@@ -71,6 +73,11 @@ def main() -> int:
     RUNTIME.mkdir(parents=True, exist_ok=True)
 
     _copy_tree(REPO_SRC / "gpx_track", RUNTIME / "gpx_track")
+    _copy_file(REPO_SRC / "dialog_paths.py", RUNTIME / "dialog_paths.py")
+    _copy_file(REPO_SRC / "common_species_list.py", RUNTIME / "common_species_list.py")
+    common_list = REPO_SRC.parent / "data" / "map_common_species.txt"
+    if common_list.is_file():
+        _copy_file(common_list, RUNTIME / "map_common_species.txt")
     for name in LEGACY_RUNTIME_FILES:
         legacy = RUNTIME / name
         if legacy.is_file():
@@ -95,7 +102,7 @@ def main() -> int:
         _copy_file(taxo, TOOL_DIR / "data" / "species" / "bird_classification.json")
 
     print(f"已同步到 {RUNTIME}")
-    print("  gpx_track/, record_submit/exif_read.py")
+    print("  gpx_track/, dialog_paths.py, common_species_list.py, record_submit/exif_read.py")
     if any((assets / n).is_file() for n in ("birdy_logo_128.png", "logo.png")):
         print(f"  图标 -> {assets}")
 

@@ -46,6 +46,8 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import QRect, Qt, QTimer, QThread, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QImage, QPixmap
 
+from dialog_paths import resolve_start_dir
+
 try:
     from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent
     from PyQt5.QtMultimediaWidgets import QVideoWidget
@@ -2719,6 +2721,8 @@ class VideoStabilizeDialog(QDialog):
         self._default_dir = default_dir or ""
         self._default_output_dir = default_output_dir or "./watermarked"  # 默认输出到watermarked目录
         self._video_path = ""
+        self._last_input_dialog_dir = ""
+        self._last_output_dialog_dir = ""
         self._worker: Optional[VideoStabilizeWorker] = None
         self._options = VideoStabilizeOptions()
         self._preview_loader: Optional[VideoPreviewWorker] = None
@@ -3298,13 +3302,20 @@ class VideoStabilizeDialog(QDialog):
 
     def _browse_video_file(self) -> None:
         """浏览选择视频文件。"""
+        start = resolve_start_dir(
+            self._last_input_dialog_dir,
+            self._video_path,
+            self._default_dir,
+            kind="video",
+        )
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "选择视频文件",
-            self._default_dir,
+            start,
             "视频文件 (*.mp4 *.avi *.mov *.mkv *.wmv *.flv);;所有文件 (*)"
         )
         if file_path:
+            self._last_input_dialog_dir = str(Path(file_path).parent)
             self._set_video_file(file_path)
 
     def _set_video_file(self, path: str) -> None:
@@ -3381,11 +3392,19 @@ class VideoStabilizeDialog(QDialog):
         if self._video_path:
             default_path = Path(self._video_path)
             default_name = f"{default_path.stem}_stabilized{output_ext}"
-            # 默认输出到watermarked目录
-            default_dir = self._default_output_dir or str(default_path.parent)
+            video_parent = str(default_path.parent)
         else:
             default_name = f"output_stabilized{output_ext}"
-            default_dir = self._default_output_dir or self._default_dir
+            video_parent = self._default_dir
+
+        default_dir = resolve_start_dir(
+            self._last_output_dialog_dir,
+            self.output_input.text().strip() if hasattr(self, "output_input") else "",
+            self._default_output_dir,
+            video_parent,
+            self._default_dir,
+            kind="output",
+        )
 
         file_path, _ = QFileDialog.getSaveFileName(
             self,
@@ -3394,6 +3413,7 @@ class VideoStabilizeDialog(QDialog):
             "MP4 (*.mp4);;AVI (*.avi);;MKV (*.mkv);;所有文件 (*)"
         )
         if file_path:
+            self._last_output_dialog_dir = str(Path(file_path).parent)
             self.output_input.setText(file_path)
 
     def _on_preview_load_progress(self, current: int, total: int) -> None:
@@ -3755,6 +3775,9 @@ class VideoStabilizeDialog(QDialog):
 
             print(f"[视频稳定GUI] 加载已保存的参数", flush=True)
 
+            self._last_input_dialog_dir = str(state.get('last_input_dialog_dir') or '')
+            self._last_output_dialog_dir = str(state.get('last_output_dialog_dir') or '')
+
             # 恢复时间范围
             if 'start_time' in state:
                 self.start_time_spin.setValue(state['start_time'])
@@ -3823,6 +3846,8 @@ class VideoStabilizeDialog(QDialog):
 
         try:
             state = {
+                'last_input_dialog_dir': self._last_input_dialog_dir,
+                'last_output_dialog_dir': self._last_output_dialog_dir,
                 # 时间范围
                 'start_time': self.start_time_spin.value(),
                 'end_time': self.end_time_spin.value(),

@@ -77,4 +77,9 @@ def test_real_gui_left_panel_keeps_right_side_controls(qapp, monkeypatch):
     assert scroll is not None
     assert scroll.width() >= 400
 
+    # 常见种：显示开关与清单编辑入口都必须存在
+    assert hasattr(win, "track_map_hide_common_checkbox")
+    assert win.track_map_hide_common_checkbox.text() == "不显示常见种鸟图"
+    assert hasattr(win, "track_map_common_species_btn")
+
     win.close()

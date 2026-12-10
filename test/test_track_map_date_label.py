@@ -1772,6 +1772,8 @@ def test_gpx_mode_exif_fallback_drawn_only_when_within_view():
 
     td = Path(tempfile.mkdtemp(prefix="birdy_tm_fb_"))
     photo_root, gpx_path = _fallback_map_fixture(td)
+    empty_common = td / "empty_common.txt"
+    empty_common.write_text("# 测试：不隐藏任何鸟种\n", encoding="utf-8")
     written = generate_track_maps(
         reports_dir=str(td / "reports"),
         gpx_paths=[str(gpx_path)],
@@ -1782,6 +1784,7 @@ def test_gpx_mode_exif_fallback_drawn_only_when_within_view():
         include_elevation=False,
         basemap_style="none",
         preview_only=True,
+        common_species_file=str(empty_common),
     )
     assert Path(written["track_png"]).is_file()
     # 池鹭（超时） + 夜鹭（无时间） 补充绘制；苍鹭视野外未绘制
@@ -1798,6 +1801,8 @@ def test_gpx_mode_exif_fallback_disabled_when_unchecked():
 
     td = Path(tempfile.mkdtemp(prefix="birdy_tm_fboff_"))
     photo_root, gpx_path = _fallback_map_fixture(td)
+    empty_common = td / "empty_common.txt"
+    empty_common.write_text("# 测试：不隐藏任何鸟种\n", encoding="utf-8")
     written = generate_track_maps(
         reports_dir=str(td / "reports"),
         gpx_paths=[str(gpx_path)],
@@ -1808,8 +1813,75 @@ def test_gpx_mode_exif_fallback_disabled_when_unchecked():
         include_elevation=False,
         basemap_style="none",
         preview_only=True,
+        common_species_file=str(empty_common),
     )
     assert Path(written["track_png"]).is_file()
     assert "map_exif_fallback_drawn" not in written
     # 3 张匹配不上（超时/无时间）且不回退
     assert written.get("skipped_time_mismatch") == "3"
+
+
+def test_dense_loop_layout_avoids_track_and_anchor_dots():
+    """密集环线多簇：排布后不得有鸟图压轨迹或盖住观测点（必要时自动缩图）。"""
+    import math
+
+    import matplotlib.pyplot as plt
+
+    from gpx_track.track_map import (
+        _fit_cluster_layouts_shrinking_thumbs,
+        _layout_collision_count,
+        _map_xy,
+    )
+
+    photos = []
+    n_sites = 12
+    for k in range(n_sites):
+        ang = 2.0 * math.pi * k / n_sites
+        lat = 30.20 + 0.006 * math.sin(ang)
+        lon = 115.10 + 0.008 * math.cos(ang)
+        for j in range(3):
+            photos.append(
+                BirdPhoto(f"loop_{k}_{j}.jpg", f"鸟{k}{j}", None, lat, lon)
+            )
+
+    fig, ax = plt.subplots(figsize=(9, 16), dpi=100)
+    ax.set_xlim(115.07, 115.13)
+    ax.set_ylim(30.17, 30.23)
+    ax.set_aspect("auto")
+    fig.canvas.draw()
+    track = [
+        (
+            115.10 + 0.008 * math.cos(2.0 * math.pi * i / 80),
+            30.20 + 0.006 * math.sin(2.0 * math.pi * i / 80),
+        )
+        for i in range(81)
+    ]
+    track_xy = [_map_xy(lon, lat, use_gcj=False) for lon, lat in track]
+    try:
+        layouts, diam, label_fs = _fit_cluster_layouts_shrinking_thumbs(
+            ax,
+            photos,
+            max_markers=None,
+            thumb_diameter=120,
+            use_gcj=False,
+            radius_km=0.1,
+            east_up=False,
+            top_axes=None,
+            bottom_axes=None,
+            track_xy=track_xy,
+        )
+        assert layouts
+        assert diam <= 120
+        assert (
+            _layout_collision_count(
+                ax,
+                layouts,
+                thumb_diameter=diam,
+                label_fs=label_fs,
+                track_xy=track_xy,
+            )
+            == 0
+        )
+    finally:
+        plt.close(fig)
+

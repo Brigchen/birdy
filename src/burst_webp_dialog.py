@@ -41,6 +41,8 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import QRect, QRectF, Qt, QTimer, QThread, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 
+from dialog_paths import resolve_start_dir
+
 from burst_anchor import (
     FrameLayout,
     geom_from_first,
@@ -865,6 +867,7 @@ class BurstWebpDialog(QDialog):
         ah = max(int(scr.height()) - 48, 520)
         self.resize(min(1240, aw), min(820, ah))
         self._default_dir = default_dir or ""
+        self._last_dialog_dir = ""
         self._preview_qimages: List[QImage] = []
         self._preview_dur_ms = 500.0
         self._preview_idx = 0
@@ -1496,6 +1499,7 @@ class BurstWebpDialog(QDialog):
         if not files:
             _burst_gui_log("操作：添加图片取消。")
             return
+        self._remember_file_dialog_dir(files[0])
         proj_files = [f for f in files if is_burst_project_path(f)]
         img_files = [
             f
@@ -1591,22 +1595,24 @@ class BurstWebpDialog(QDialog):
         self._schedule_ref_refresh()
         self._schedule_project_save()
 
-    def _file_dialog_start_dir(self) -> str:
+    def _file_dialog_start_dir(self, kind: str = "photo") -> str:
+        project_dir = ""
         if self._project_path is not None:
-            parent = str(self._project_path.parent)
-            if os.path.isdir(parent):
-                return parent
+            project_dir = str(self._project_path.parent)
         hint = str(self._last_project_path_hint or "").strip()
-        if hint:
-            hp = Path(hint)
-            if hp.is_file():
-                return str(hp.parent)
-            if hp.is_dir():
-                return str(hp)
-        start = self._default_dir
-        if start and os.path.isdir(start):
-            return start
-        return os.path.expanduser("~")
+        return resolve_start_dir(
+            self._last_dialog_dir,
+            project_dir,
+            hint,
+            self._default_dir,
+            kind=kind,
+        )
+
+    def _remember_file_dialog_dir(self, selected_path: str) -> None:
+        if not selected_path:
+            return
+        path = Path(selected_path)
+        self._last_dialog_dir = str(path.parent if path.suffix else path)
 
     def _update_project_label(self) -> None:
         if self._project_path is not None:
@@ -1710,6 +1716,7 @@ class BurstWebpDialog(QDialog):
         )
         if not path:
             return
+        self._remember_file_dialog_dir(path)
         self._load_project_from_path(Path(path), user_set=True)
 
     def _ensure_project_suffix(self, path: Path) -> Path:
@@ -1738,6 +1745,7 @@ class BurstWebpDialog(QDialog):
         )
         if not path:
             return
+        self._remember_file_dialog_dir(path)
         dest = self._ensure_project_suffix(Path(path))
         self._project_path = dest
         self._project_path_user_set = True
@@ -2496,7 +2504,7 @@ class BurstWebpDialog(QDialog):
         self._schedule_burst_state_save()
 
     def _on_browse_out(self) -> None:
-        start = self._default_dir or os.path.expanduser("~")
+        start = self._file_dialog_start_dir(kind="output")
         if self.rb_export_mp4.isChecked():
             _burst_gui_log("操作：浏览输出 MP4 路径…")
             fp, _ = QFileDialog.getSaveFileName(
@@ -2510,6 +2518,7 @@ class BurstWebpDialog(QDialog):
             )
             ext = ".webp"
         if fp:
+            self._remember_file_dialog_dir(fp)
             if not fp.lower().endswith(ext):
                 fp += ext
             self.ed_out.setText(fp)
@@ -2539,7 +2548,7 @@ class BurstWebpDialog(QDialog):
         ):
             QMessageBox.information(self, "提示", "正在生成，请稍候。")
             return
-        start = self._default_dir or os.path.expanduser("~")
+        start = self._file_dialog_start_dir(kind="video")
         src, _ = QFileDialog.getOpenFileName(
             self,
             "选择 MP4",
@@ -2548,6 +2557,7 @@ class BurstWebpDialog(QDialog):
         )
         if not src:
             return
+        self._remember_file_dialog_dir(src)
         try:
             n_src, src_fps = probe_mp4(src)
         except Exception as e:

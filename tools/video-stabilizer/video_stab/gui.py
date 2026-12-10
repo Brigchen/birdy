@@ -9,7 +9,7 @@ from pathlib import Path
 
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QSettings
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import (
     QApplication,
@@ -43,6 +43,7 @@ from .shortcut import create_desktop_shortcut
 from .worker import StabilizeWorker
 
 setup_import_paths()
+from dialog_paths import resolve_start_dir  # noqa: E402
 
 APP_TITLE = "Video Stabilizer"
 APP_SUB = "观鸟录像 · 三脚架固定 / 鸟类追踪稳定"
@@ -60,6 +61,11 @@ class MainWindow(QMainWindow):
         self._duration = 0.0
         self._preview_path = ""
         self._folder_files: list[str] = []
+        self._last_input_dir = ""
+        self._last_output_dir = ""
+        self._settings = QSettings("Birdy", "VideoStabilizer")
+        self._last_input_dir = str(self._settings.value("last_input_dir", "") or "")
+        self._last_output_dir = str(self._settings.value("last_output_dir", "") or "")
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -225,19 +231,33 @@ class MainWindow(QMainWindow):
             self.canvas.clear_frame()
 
     def _pick_file(self) -> None:
+        start = resolve_start_dir(
+            self._last_input_dir,
+            self.input_edit.text().strip(),
+            kind="video",
+        )
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择视频", "", "Video (*.mp4 *.mov *.mkv *.m4v);;All (*.*)"
+            self, "选择视频", start, "Video (*.mp4 *.mov *.mkv *.m4v);;All (*.*)"
         )
         if not path:
             return
+        self._last_input_dir = str(Path(path).parent)
+        self._settings.setValue("last_input_dir", self._last_input_dir)
         self.input_edit.setText(path)
         self.output_edit.setText(suggest_output_path(path, self.mode_combo.currentData()))
         self._set_preview_files([path])
 
     def _pick_dir(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "选择视频目录")
+        start = resolve_start_dir(
+            self._last_input_dir,
+            self.input_edit.text().strip(),
+            kind="video",
+        )
+        path = QFileDialog.getExistingDirectory(self, "选择视频目录", start)
         if not path:
             return
+        self._last_input_dir = path
+        self._settings.setValue("last_input_dir", path)
         self.input_edit.setText(path)
         self.output_edit.setText(suggest_output_dir(path))
         self._reload_folder()
@@ -251,15 +271,29 @@ class MainWindow(QMainWindow):
         self._append_log(f"目录内视频 {len(files)} 个")
 
     def _pick_output(self) -> None:
+        current_output = self.output_edit.text().strip()
+        start = resolve_start_dir(
+            self._last_output_dir,
+            current_output,
+            self.input_edit.text().strip(),
+            default_output_dir(),
+            kind="output",
+        )
         if self._is_folder_input():
-            path = QFileDialog.getExistingDirectory(self, "输出目录", self.output_edit.text())
+            path = QFileDialog.getExistingDirectory(self, "输出目录", start)
             if path:
+                self._last_output_dir = path
+                self._settings.setValue("last_output_dir", path)
                 self.output_edit.setText(path)
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "输出路径", self.output_edit.text(), "MP4 (*.mp4)"
+            self, "输出路径",
+            os.path.join(start, Path(current_output).name) if current_output else start,
+            "MP4 (*.mp4)",
         )
         if path:
+            self._last_output_dir = str(Path(path).parent)
+            self._settings.setValue("last_output_dir", self._last_output_dir)
             if not path.lower().endswith(".mp4"):
                 path += ".mp4"
             self.output_edit.setText(path)

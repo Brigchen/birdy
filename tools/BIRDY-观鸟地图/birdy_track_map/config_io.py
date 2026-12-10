@@ -22,6 +22,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "include_elevation": True,
     "show_key_places": False,
     "key_places_text": "",
+    "common_species_file": "",
+    "hide_common_species": True,
     "wm_logo_path": "",
     "wm_logo_width_ratio": 0.30,
     "gpx_match_exif_tz": "Asia/Shanghai",

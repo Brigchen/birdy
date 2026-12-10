@@ -9,7 +9,7 @@ import webbrowser
 from pathlib import Path
 from typing import Optional
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QSettings
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -33,6 +33,7 @@ from .report import default_report_path, write_html_report
 from .worker import ScoreWorker
 
 setup_import_paths()
+from dialog_paths import resolve_start_dir  # noqa: E402
 
 APP_TITLE = "清晰度打分"
 APP_SUB = "调用 Birdy 认种前模糊评分 · 只读 · HTML 报告"
@@ -76,6 +77,8 @@ class ClarityMeterWindow(QMainWindow):
         self.setWindowTitle(APP_TITLE)
         self.resize(720, 480)
         self._worker: Optional[ScoreWorker] = None
+        self._settings = QSettings("Birdy", "ClarityMeter")
+        self._last_folder = str(self._settings.value("dialog_last_dir", "") or "")
         root = QWidget()
         self.setCentralWidget(root)
         lay = QVBoxLayout(root)
@@ -130,8 +133,13 @@ class ClarityMeterWindow(QMainWindow):
         lay.addWidget(hint)
 
     def _browse(self) -> None:
-        d = QFileDialog.getExistingDirectory(self, "选择图片目录", self.folder_edit.text())
+        start = resolve_start_dir(
+            self._last_folder, self.folder_edit.text().strip(), kind="photo"
+        )
+        d = QFileDialog.getExistingDirectory(self, "选择图片目录", start)
         if d:
+            self._last_folder = d
+            self._settings.setValue("dialog_last_dir", d)
             self.folder_edit.setText(d)
 
     def _append(self, msg: str) -> None:

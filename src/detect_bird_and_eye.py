@@ -919,6 +919,7 @@ def _load_bird_classification():
 # 当前分类器使用的名单。地理索引文件里的下标仍指向 models/bird_info.json，
 # 换模型后按学名（其次中文名）映到这份名单。
 _ACTIVE_SPECIES_ROWS: Optional[List] = None
+_ACTIVE_SPECIES_MODEL_KIND: Optional[str] = None
 _LEGACY_SPECIES_ROWS: Optional[List] = None
 _LEGACY_TO_ACTIVE: Optional[Dict[int, int]] = None
 
@@ -946,16 +947,32 @@ def read_species_label_rows(path: str) -> List[List[str]]:
     return rows
 
 
-def bind_active_species_rows(rows: List) -> None:
-    """分类器加载后绑定名单，并清掉按旧下标缓存的地理白名单。"""
-    global _ACTIVE_SPECIES_ROWS, _SCI_TO_BIRD_INDEX, _CN_TO_BIRD_INDEX
+def bind_active_species_rows(rows: List, model_kind: Optional[str] = None) -> None:
+    """分类器加载后绑定名单，并清掉按旧下标缓存的地理白名单。
+
+    model_kind 为 ``mnv4s`` / ``resnet34`` / ``efficientnet_b0`` 时，
+    地理文件里的 region_species_extra 可按模型类型选取；未传时按名单内容推断。
+    """
+    global _ACTIVE_SPECIES_ROWS, _ACTIVE_SPECIES_MODEL_KIND
+    global _SCI_TO_BIRD_INDEX, _CN_TO_BIRD_INDEX
     global _CHINA_SPECIES_INDICES, _CN_ADMIN_SPECIES_BY_NAME, _LEGACY_TO_ACTIVE
     _ACTIVE_SPECIES_ROWS = rows
+    _ACTIVE_SPECIES_MODEL_KIND = model_kind or infer_species_model_kind_from_rows(rows)
     _SCI_TO_BIRD_INDEX = None
     _CN_TO_BIRD_INDEX = None
     _CHINA_SPECIES_INDICES = None
     _CN_ADMIN_SPECIES_BY_NAME = None
     _LEGACY_TO_ACTIVE = None
+
+
+def infer_species_model_kind_from_rows(rows: List) -> str:
+    """根据名单长度/首行学名推断当前模型类型（仅用于选择 extra 索引）。"""
+    try:
+        if len(rows) >= 11200:
+            return LOCAL_SPECIES_MODEL_MNV4S
+    except TypeError:
+        pass
+    return LOCAL_SPECIES_MODEL_RESNET34
 
 
 def _legacy_species_rows() -> List:
@@ -1011,6 +1028,76 @@ def _map_legacy_species_index(old_idx) -> Optional[int]:
     except (TypeError, ValueError):
         return None
     return _legacy_to_active_index().get(old_i)
+
+
+def _species_sci_key(value: object) -> str:
+    """学名匹配键：小写、压缩空白、只保留前两个词（属名 + 种加词）。"""
+    s = str(value or "").strip().lower()
+    parts = re.sub(r"\s+", " ", s).split(" ")
+    return " ".join(parts[:2]) if len(parts) >= 2 else s
+
+
+def _region_extra_active_indices(geo_data: Dict, region_key: str) -> set:
+    """读取地理文件中绕过 eBird code 的补充物种。
+
+    - ``region_legacy_extra``：旧 bird_info index，仍走 legacy→active 映射，
+      适用于 code_mapping 缺失的物种（如雀鹰、苍鹰、棕脸鹟莺）。
+    - ``region_species_extra``：当前 mnv4s 名单 index。若运行时也是 mnv4s，
+      按范围直接采用；其它模型按 ``region_species_extra_detail`` 的学名重新映射，
+      避免把 11229 名单的下标误用到 10964 名单。
+    """
+    result: set = set()
+
+    legacy_extra = (geo_data.get("region_legacy_extra") or {}).get(region_key, [])
+    for old_idx in legacy_extra:
+        mapped = _map_legacy_species_index(old_idx)
+        if mapped is not None:
+            result.add(mapped)
+
+    active_rows = _active_species_rows()
+    if not active_rows:
+        return result
+    kind = _ACTIVE_SPECIES_MODEL_KIND or infer_species_model_kind_from_rows(active_rows)
+    extra_indices = (geo_data.get("region_species_extra") or {}).get(region_key, [])
+    if not isinstance(extra_indices, list) or not extra_indices:
+        return result
+
+    if kind == LOCAL_SPECIES_MODEL_MNV4S:
+        for idx in extra_indices:
+            try:
+                idx = int(idx)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= idx < len(active_rows):
+                result.add(idx)
+        return result
+
+    # 非 mnv4s：用明细里的学名映射到当前模型，禁止直接复用下标。
+    details = (geo_data.get("region_species_extra_detail") or {}).get(region_key, [])
+    sci_to_idx: Dict[str, int] = {}
+    cn_to_idx: Dict[str, int] = {}
+    for idx, row in enumerate(active_rows):
+        if not isinstance(row, list):
+            continue
+        if len(row) > 2:
+            key = _species_sci_key(row[2])
+            if key and key not in sci_to_idx:
+                sci_to_idx[key] = idx
+        if row:
+            cn_key = str(row[0] or "").strip()
+            if cn_key and cn_key not in cn_to_idx:
+                cn_to_idx[cn_key] = idx
+    for item in details if isinstance(details, list) else []:
+        if not isinstance(item, dict):
+            continue
+        idx = sci_to_idx.get(_species_sci_key(item.get("sci")))
+        if idx is None:
+            # 旧模型里学名可能仍是 Ixobrychus，而明细保存的是当前模型的
+            # Botaurus；用清单中文名再兜底一次。
+            idx = cn_to_idx.get(str(item.get("cn") or "").strip())
+        if idx is not None:
+            result.add(idx)
+    return result
 
 
 def _load_bird_info_index_maps() -> None:
@@ -1119,6 +1206,13 @@ def _load_china_species_indices() -> set:
             if idx is not None:
                 _CHINA_SPECIES_INDICES.add(idx)
 
+        # 省级 extra 也并入全国白名单（否则省级新增物种在 china 模式仍会被过滤）
+        for region_key in regions:
+            if region_key == "CN" or str(region_key).startswith("CN-"):
+                _CHINA_SPECIES_INDICES.update(
+                    _region_extra_active_indices(geo_data, region_key)
+                )
+
         print(f"中国物种白名单已加载: {len(_CHINA_SPECIES_INDICES)} 种")
     except Exception as e:
         print(f"警告: 加载中国物种索引失败: {e}")
@@ -1175,6 +1269,7 @@ def _load_cn_admin_species_by_name() -> Dict[str, set]:
                 idx = _map_legacy_species_index(code_mapping.get(code))
                 if idx is not None:
                     acc.add(idx)
+            acc.update(_region_extra_active_indices(geo_data, rkey))
             if acc:
                 _CN_ADMIN_SPECIES_BY_NAME[disp] = acc
     except Exception as e:
@@ -1751,7 +1846,7 @@ class BirdSpeciesClassifier:
                 transforms.Normalize([0.485, 0.456, 0.406],
                                       [0.229, 0.224, 0.225]),
             ])
-        bind_active_species_rows(self.bird_info)
+        bind_active_species_rows(self.bird_info, self.local_species_model)
         if len(self.bird_info) != self.num_classes:
             print(
                 f"警告: 分类头 {self.num_classes} 类，名单 {len(self.bird_info)} 条，"

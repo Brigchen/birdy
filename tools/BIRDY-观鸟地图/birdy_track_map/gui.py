@@ -44,6 +44,8 @@ from .paths import (
 from .worker import TrackMapWorker
 
 setup_import_paths()
+from dialog_paths import resolve_start_dir
+from common_species_list import default_common_species_path, open_common_species_in_editor  # noqa: E402
 
 from gpx_track import TrackMapPreviewPanel, resolve_gpx_path_list  # noqa: E402
 from gpx_track.track_map import (  # noqa: E402
@@ -400,6 +402,18 @@ class MainWindow(QMainWindow):
         )
         self.show_places_checkbox.toggled.connect(self.key_places_input.setEnabled)
         oform.addRow("关键地点:", self.key_places_input)
+        common_row = QHBoxLayout()
+        self.hide_common_checkbox = QCheckBox("不显示常见种鸟图")
+        self.hide_common_checkbox.setToolTip(
+            "勾选：清单内鸟种不显示鸟图，但仍计入种数；取消勾选则照常显示。"
+        )
+        common_row.addWidget(self.hide_common_checkbox)
+        common_btn = QPushButton("编辑常见种清单…")
+        common_btn.setToolTip("编辑清单内容；每行一个中文名，保存后重新生成生效。")
+        common_btn.clicked.connect(self._pick_common_species)
+        common_row.addWidget(common_btn)
+        common_row.addStretch(1)
+        oform.addRow("常见种:", common_row)
         self.exif_tz_combo = self._make_tz_combo()
         self.gpx_tz_combo = self._make_tz_combo()
         oform.addRow("EXIF 时区:", self.exif_tz_combo)
@@ -516,6 +530,7 @@ class MainWindow(QMainWindow):
         self.show_places_checkbox.setChecked(bool(c.get("show_key_places", False)))
         self.key_places_input.setText(c.get("key_places_text", ""))
         self.key_places_input.setEnabled(self.show_places_checkbox.isChecked())
+        self.hide_common_checkbox.setChecked(bool(c.get("hide_common_species", True)))
         self.logo_input.setText(c.get("wm_logo_path", ""))
         self.logo_ratio_input.setValue(float(c.get("wm_logo_width_ratio", 0.30)))
         set_combo_timezone(
@@ -541,6 +556,7 @@ class MainWindow(QMainWindow):
         c["include_elevation"] = self.elevation_checkbox.isChecked()
         c["show_key_places"] = self.show_places_checkbox.isChecked()
         c["key_places_text"] = self.key_places_input.text().strip()
+        c["hide_common_species"] = self.hide_common_checkbox.isChecked()
         c["wm_logo_path"] = self.logo_input.text().strip()
         c["wm_logo_width_ratio"] = float(self.logo_ratio_input.value())
         c["gpx_match_exif_tz"] = read_combo_timezone(self.exif_tz_combo)
@@ -550,9 +566,32 @@ class MainWindow(QMainWindow):
         self.log.append(msg)
 
     def _pick_dir(self, field: QLineEdit) -> None:
-        d = QFileDialog.getExistingDirectory(self, "选择文件夹", field.text())
+        is_output = field is self.output_folder_input
+        key = "dialog_last_dir_output" if is_output else "dialog_last_dir_photo"
+        start = resolve_start_dir(
+            self._config.get(key),
+            field.text().strip(),
+            self._config.get("photo_folder", ""),
+            self._config.get("output_folder", ""),
+            kind="output" if is_output else "photo",
+        )
+        d = QFileDialog.getExistingDirectory(self, "选择文件夹", start)
         if d:
+            self._config[key] = d
             field.setText(d)
+
+    def _pick_common_species(self) -> None:
+        try:
+            path = open_common_species_in_editor(
+                self._config.get("common_species_file", "")
+                or default_common_species_path()
+            )
+            self._config["common_species_file"] = str(path)
+            self._sync_config_from_ui()
+            save_config(self._config)
+            self._append_log(f"常见种清单：{path}；保存后重新生成生效。")
+        except Exception as e:
+            QMessageBox.warning(self, "无法打开清单", str(e))
 
     def _gpx_paths_from_ui(self) -> List[str]:
         paths: List[str] = []
@@ -563,7 +602,13 @@ class MainWindow(QMainWindow):
         return resolve_gpx_path_list(gpx_paths=paths)
 
     def _add_gpx_files(self) -> None:
-        start = self.gpx_list.item(0).text() if self.gpx_list.count() else ""
+        start = resolve_start_dir(
+            self._config.get("dialog_last_dir_gpx"),
+            self.gpx_list.item(0).text() if self.gpx_list.count() else "",
+            self._config.get("gpx_file_path", ""),
+            self._config.get("photo_folder", ""),
+            kind="gpx",
+        )
         paths, _ = QFileDialog.getOpenFileNames(
             self,
             "选择 GPX 文件（可多选）",
@@ -572,6 +617,7 @@ class MainWindow(QMainWindow):
         )
         if not paths:
             return
+        self._config["dialog_last_dir_gpx"] = str(Path(paths[0]).parent)
         existing = {
             self.gpx_list.item(i).text()
             for i in range(self.gpx_list.count())
@@ -585,13 +631,20 @@ class MainWindow(QMainWindow):
             self.gpx_list.takeItem(self.gpx_list.row(item))
 
     def _pick_logo(self) -> None:
+        start = resolve_start_dir(
+            self._config.get("dialog_last_dir_logo"),
+            self.logo_input.text().strip(),
+            self._config.get("photo_folder", ""),
+            kind="photo",
+        )
         path, _ = QFileDialog.getOpenFileName(
             self,
             "选择 Logo 图片",
-            self.logo_input.text(),
+            start,
             "Images (*.png *.jpg *.jpeg *.webp);;All (*.*)",
         )
         if path:
+            self._config["dialog_last_dir_logo"] = str(Path(path).parent)
             self.logo_input.setText(path)
 
     def _build_kwargs(self, *, preview: bool) -> Dict[str, Any]:
@@ -623,6 +676,8 @@ class MainWindow(QMainWindow):
             logo_width_ratio=float(c.get("wm_logo_width_ratio", 0.30)),
             exif_tz=normalize_tz_name(c.get("gpx_match_exif_tz", DEFAULT_EXIF_TZ)),
             gpx_tz=normalize_tz_name(c.get("gpx_match_gpx_tz", DEFAULT_GPX_TZ)),
+            common_species_file=str(c.get("common_species_file", "") or ""),
+            hide_common_species=bool(c.get("hide_common_species", True)),
         )
 
     def _busy(self) -> bool:

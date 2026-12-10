@@ -52,7 +52,7 @@ _VECTOR_THEME_IDS = frozenset(
         "wine",
     }
 )
-_DARK_THEME_IDS = frozenset({"dark", "darkblue", "wine", "grey"})
+_DARK_THEME_IDS = frozenset({"dark", "darkblue", "wine", "grey", "whitesmoke"})
 _SATELLITE_IDS = frozenset(
     {
         "satellite",
@@ -200,11 +200,33 @@ def _compose_tile_layers(layers: Sequence[Image.Image]) -> Image.Image:
     return out
 
 
+def _apply_satellite_dark_overlay(
+    img: Image.Image, alpha: float = 0.50
+) -> Image.Image:
+    """卫星影像叠一层深蓝黑半透明蒙层，压住大片亮地表，让轨迹与鸟名更醒目。
+
+    蒙层后只做很小的对比/饱和补偿，避免又把中高亮拉回去抵消压暗效果。
+    """
+    rgba = img.convert("RGBA")
+    alpha_ch = rgba.getchannel("A")
+    rgb = rgba.convert("RGB")
+    tint = Image.new("RGB", rgb.size, (10, 20, 32))
+    a = max(0.0, min(1.0, float(alpha)))
+    rgb = Image.blend(rgb, tint, a)
+    rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
+    rgb = ImageEnhance.Color(rgb).enhance(1.08)
+    out = rgb.convert("RGBA")
+    out.putalpha(alpha_ch)
+    return out
+
+
 def _apply_vector_theme_look(img: Image.Image, style: str) -> Image.Image:
     """在标准矢量底图上近似高德官方 mapStyle 主题。"""
     s = normalize_basemap_style(style)
-    if s in ("normal", "satellite", "satellite_roads"):
+    if s == "normal":
         return img
+    if is_satellite_basemap_style(s):
+        return _apply_satellite_dark_overlay(img)
 
     rgba = img.convert("RGBA")
     rgb = rgba.convert("RGB")
@@ -233,12 +255,54 @@ def _apply_vector_theme_look(img: Image.Image, style: str) -> Image.Image:
         rgb = ImageEnhance.Brightness(rgb).enhance(1.12)
         rgb = ImageEnhance.Contrast(rgb).enhance(0.92)
     elif s == "whitesmoke":
+        # “远山黛”：先把标准矢量底图映射成绿白基调，再整体叠 50% 深绿掩层。
+        # 水体单独映射为偏蓝的深青，保证公园水系与陆地一眼可分。
         arr = np.asarray(rgb, dtype=np.float32)
-        grey = arr.mean(axis=2, keepdims=True)
-        arr = grey * 0.72 + arr * 0.28
-        arr[..., 2] = np.clip(arr[..., 2] * 1.04 + 6, 0, 255)
-        arr = np.clip(arr * 1.06 + 8, 0, 255)
-        rgb = Image.fromarray(arr.astype(np.uint8), mode="RGB")
+        r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
+        t = np.clip(lum / 255.0, 0.0, 1.0)
+        chroma = arr.max(axis=2) - arr.min(axis=2)
+
+        water = (b > g + 5.0) & (b > r + 14.0) & (b > 90.0)
+        vegetation = (
+            (g > r + 4.0) & (g > b + 4.0) & (g > 45.0) & ~water
+        )
+        # 道路/建筑：原图接近中性浅色，稍提亮，避免与陆地糊成一片
+        built = (chroma < 16.0) & (lum > 205.0) & ~water & ~vegetation
+
+        land_base = np.stack(
+            [104.0 + 30.0 * t, 146.0 + 40.0 * t, 118.0 + 30.0 * t], axis=-1
+        )
+        veg_base = np.stack(
+            [20.0 + 26.0 * t, 74.0 + 52.0 * t, 38.0 + 30.0 * t], axis=-1
+        )
+        water_base = np.stack(
+            [34.0 + 28.0 * t, 92.0 + 42.0 * t, 150.0 + 52.0 * t], axis=-1
+        )
+        built_base = np.stack(
+            [120.0 + 30.0 * t, 158.0 + 40.0 * t, 132.0 + 30.0 * t], axis=-1
+        )
+
+        base = land_base
+        base = np.where(built[..., None], built_base, base)
+        base = np.where(vegetation[..., None], veg_base, base)
+        base = np.where(water[..., None], water_base, base)
+        # 保留少量原图纹理，避免整块死色
+        base = base * 0.9 + arr * 0.1
+        # 50% 深绿掩层：整体压到深绿→绿，白字/白线才有足够反差
+        overlay = np.array([5.0, 36.0, 25.0], dtype=np.float32)
+        arr = base * 0.5 + overlay * 0.5
+        # 地图自带注记：原图深色文字/图标在深绿底上几乎看不见，统一提亮为近白
+        # 只按亮度筛选：水体/绿地的填充本身较亮，不会误伤；深色字（含蓝字、
+        # 绿字）都能被提亮，避免出现深蓝/深绿注记。
+        label = lum < 185.0
+        arr = np.where(
+            label[..., None],
+            np.array([233.0, 237.0, 234.0], dtype=np.float32),
+            arr,
+        )
+        rgb = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.04)
     elif s == "fresh":
         arr = np.asarray(rgb, dtype=np.float32)
         arr[..., 1] = np.clip(arr[..., 1] * 1.18 + 8, 0, 255)
@@ -492,7 +556,7 @@ def fetch_amap_basemap_rgba(
     if failed > cols * rows // 2:
         raise RuntimeError("高德底图瓦片下载失败过多，请检查网络与 API Key 权限")
 
-    if style in _VECTOR_THEME_IDS and style not in ("normal", "digital"):
+    if style in _VECTOR_THEME_IDS or is_satellite_basemap_style(style):
         mosaic = _apply_vector_theme_look(mosaic, style)
 
     crop_x0 = int(round(px_west - tx0 * TILE_SIZE))

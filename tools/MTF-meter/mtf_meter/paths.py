@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 _TOOL_DIR = Path(__file__).resolve().parents[1]
+_BIRDY_SRC = _TOOL_DIR.parent.parent / "src"
 
 
 def tool_dir() -> Path:
@@ -24,8 +25,11 @@ def config_path() -> Path:
 
 def setup_import_paths() -> None:
     tool = str(_TOOL_DIR)
+    src = str(_BIRDY_SRC)
     if tool not in sys.path:
         sys.path.insert(0, tool)
+    if _BIRDY_SRC.is_dir() and src not in sys.path:
+        sys.path.insert(0, src)
     os.environ["MTF_METER_DIR"] = tool
 
 

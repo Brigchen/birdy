@@ -95,6 +95,17 @@ def rawpy_available() -> bool:
     return bool(_RAWPY_OK)
 
 
+# 用户在 DxO 调用失败弹窗中选择「使用内置 JPEG」时才置 True。
+# 为 True 时 read_raw_bgr_full 直接取 RAW 内嵌预览，不再做全尺寸 demosaic。
+_FORCE_EMBEDDED_JPEG = False
+
+
+def set_force_embedded_jpeg(force: bool) -> None:
+    """设置是否强制使用 RAW 内嵌 JPEG（用户显式选择时才启用）。"""
+    global _FORCE_EMBEDDED_JPEG
+    _FORCE_EMBEDDED_JPEG = bool(force)
+
+
 # ==================== DNG 转换（适用于 rawpy 不支持的新相机） ====================
 
 _DNG_CONVERTER_PATH: Optional[str] = None
@@ -421,6 +432,15 @@ def read_raw_bgr_full(path: str, *, half_size: bool = False) -> np.ndarray:
         path: RAW 文件路径
         half_size: 是否半尺寸 demosaic，默认 False（全尺寸）
     """
+    if _FORCE_EMBEDDED_JPEG:
+        img = _extract_embedded_jpeg(path)
+        if img is not None:
+            print(
+                f"[image_io] 按用户选择使用内置 JPEG: {Path(path).name}",
+                flush=True,
+            )
+            return img
+
     if not _RAWPY_OK:
         raise RuntimeError("未安装 rawpy，无法读取 RAW。请执行: pip install rawpy")
 
